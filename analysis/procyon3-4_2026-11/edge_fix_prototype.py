@@ -49,8 +49,9 @@ python edge_fix_prototype.py recombine --out DIR --source L --label NEW --mode {
     [--tags TAG...]
 python edge_fix_prototype.py figure --kt-src DIR --run-dir RUN --annulus N --out DIR
     --before L --after L [--counts LABEL:SOURCE]...
-python edge_fix_prototype.py ktsnr --kt-src DIR --run-dir RUN --annulus N --out DIR --labels L...
+python edge_fix_prototype.py ktsnr --kt-src DIR --run-dir RUN --annulus N --out DIR --labels L... [--prefix NAME]
 python edge_fix_prototype.py pixdiff --run-dir RUN --annulus N --out DIR --pairs A:B... [--tags TAG...]
+    [--margin PX] [--thresholds T...] [--prefix NAME]
 
 ``--kt-src`` is a directory holding the ``klip_tpe`` package (a checkout of ``bf99474`` or a commit
 with the same code, for the patches), ``--run-dir`` the finished run, ``--inputs`` the folder of its
@@ -1532,7 +1533,8 @@ def cmd_ktsnr(a):
     Returns
     -------
     None
-        Writes ``LABEL_ktsnr.fits`` per label and ``ktsnr.txt`` into ``--out``.
+        Writes ``LABEL_ktsnr.fits`` per label and ``PREFIX.txt`` into ``--out``, PREFIX ``--prefix``
+        (default ``ktsnr``).
     """
     sys.path.insert(0, a.kt_src)
     from klip_tpe.products import snr_map
@@ -1564,7 +1566,7 @@ def cmd_ktsnr(a):
                      f"{int(np.nansum(sc > 5)):5d}" + ("" if noise is not None else "   (no noise map)"))
     text = "\n".join(lines)
     print(text)
-    with open(os.path.join(a.out, "ktsnr.txt"), "w") as f:
+    with open(os.path.join(a.out, f"{a.prefix}.txt"), "w") as f:
         f.write(text + "\n")
 
 
@@ -1572,8 +1574,10 @@ def cmd_pixdiff(a):
     """Compare pairs of images pixel by pixel over the zone: NaN pattern, size and place of the differences.
 
     Each pair ``A:B`` compares ``A_TAG.fits`` with ``B_TAG.fits``; B ``run`` is the run's own
-    ``annulusNN/best_clean.fits`` (with TAG ``clean``). The differences are in units of B's robust
-    sigma over the zone, with the run's coverage and the radius where they exceed 1 and 3 of it.
+    ``annulusNN/best_clean.fits`` (with TAG ``clean``). The region is the annulus widened by
+    ``--margin`` px each side, to reach the padded edges of the zone KLIP reduced. The differences
+    are in units of B's robust sigma over the annulus, with the run's coverage and the radius where
+    they exceed each of ``--thresholds`` (0 counts any difference).
 
     Parameters
     ----------
@@ -1583,7 +1587,7 @@ def cmd_pixdiff(a):
     Returns
     -------
     None
-        Writes ``pixdiff.txt`` into ``--out``.
+        Writes ``PREFIX.txt`` into ``--out``, PREFIX ``--prefix`` (default ``pixdiff``).
     """
     setup = run_setup(a.run_dir)
     rec = load_winner(a.run_dir, a.annulus)
@@ -1592,9 +1596,11 @@ def cmd_pixdiff(a):
     ny, nx = cov.shape
     yy, xx = np.mgrid[:ny, :nx]
     r = np.hypot(xx - (nx - 1) / 2.0, yy - (ny - 1) / 2.0)
-    zone = (r >= a_in) & (r < a_out)
-    lines = [f"Pixel differences over annulus {a.annulus}'s zone {a_in:.2f}-{a_out:.2f} px (pixel scale "
-             f"{float(setup['pxscale'])} arcsec), in units of the second image's robust sigma"]
+    ann = (r >= a_in) & (r < a_out)
+    zone = (r >= a_in - a.margin) & (r < a_out + a.margin)
+    lines = [f"Pixel differences over annulus {a.annulus}'s zone {a_in:.2f}-{a_out:.2f} px widened by {a.margin:g} px "
+             f"each side (pixel scale {float(setup['pxscale'])} arcsec), in units of the second image's robust sigma "
+             f"over the annulus"]
     for pair in a.pairs:
         x, y = pair.split(":", 1)
         for tag in a.tags:
@@ -1605,14 +1611,14 @@ def cmd_pixdiff(a):
                 continue
             ix = np.where(zone, fits.getdata(px).astype(float), np.nan)
             iy = np.where(zone, fits.getdata(py).astype(float), np.nan)
-            s = robust_sigma(iy[zone])
+            s = robust_sigma(iy[ann])
             d = (ix - iy) / s
             fx, fy = np.isfinite(ix), np.isfinite(iy)
             both = fx & fy
             parts = [f"{x} vs {y} ({tag}): NaN pattern {'equal' if np.array_equal(fx, fy) else 'differs'} "
                      f"({int(np.sum(fx & ~fy))} finite only in {x}, {int(np.sum(fy & ~fx))} only in {y}); "
                      f"max |diff| {np.max(np.abs(d[both])):.3g}, robust sigma of diff {robust_sigma(d[both]):.4f}"]
-            for thr in (1.0, 3.0):
+            for thr in a.thresholds:
                 m = both & (np.abs(d) > thr)
                 if m.any():
                     parts.append(f"> {thr:g}: {int(m.sum())} px, coverage {cov[m].min():.3f}-{cov[m].max():.3f} "
@@ -1622,7 +1628,7 @@ def cmd_pixdiff(a):
             lines.append("; ".join(parts))
     text = "\n".join(lines)
     print(text)
-    with open(os.path.join(a.out, "pixdiff.txt"), "w") as f:
+    with open(os.path.join(a.out, f"{a.prefix}.txt"), "w") as f:
         f.write(text + "\n")
 
 
@@ -1964,6 +1970,7 @@ def main(argv=None):
     p.add_argument("--annulus", type=int, required=True, help="annulus, counted from 1")
     p.add_argument("--out", required=True, help="the folder of the reduce step")
     p.add_argument("--labels", nargs="+", required=True, help="the reductions")
+    p.add_argument("--prefix", default="ktsnr", help="name of the output file (default ktsnr)")
     p.set_defaults(func=cmd_ktsnr)
     p = sub.add_parser("pixdiff", help="compare pairs of images pixel by pixel over the zone")
     p.add_argument("--run-dir", required=True, help="the finished run")
@@ -1971,6 +1978,11 @@ def main(argv=None):
     p.add_argument("--out", required=True, help="the folder of the reduce step")
     p.add_argument("--pairs", nargs="+", required=True, metavar="A:B", help="labels to compare; B 'run' is the run's image")
     p.add_argument("--tags", nargs="+", default=["clean", "inj"], help="passes to compare (default clean inj)")
+    p.add_argument("--margin", type=float, default=0.0,
+                   help="px beyond the annulus each side, to reach the reduced zone's padded edges (default 0)")
+    p.add_argument("--thresholds", nargs="+", type=float, default=[1.0, 3.0],
+                   help="report the pixels above each, in robust sigma; 0 counts any difference (default 1 3)")
+    p.add_argument("--prefix", default="pixdiff", help="name of the output file (default pixdiff)")
     p.set_defaults(func=cmd_pixdiff)
     p = sub.add_parser("recombine", help="combine a --pixcomb reduction's partition images with other weights")
     p.add_argument("--out", required=True, help="the folder of the reduce step")

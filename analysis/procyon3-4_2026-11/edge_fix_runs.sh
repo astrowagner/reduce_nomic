@@ -1,25 +1,27 @@
 #!/usr/bin/env bash
-# Usage: edge_fix_runs.sh KT_SRC RUN_DIR INPUTS OUT [KT_NEW]
+# Usage: edge_fix_runs.sh KT_SRC RUN_DIR INPUTS OUT [KT_NEW [KT_FIX]]
 #
 # Reproduce the edge-artifact prototype on annulus 2's winner of the Procyon_3 + 4 outerB run with
 # edge_fix_prototype.py: every variant's reduction, the stage profiles, the comparison, the
 # injection-recovery sensitivity and the before/after figure. With KT_NEW, also check klip-tpe's
-# own implementation of the fixes against the prototype. A reduction or profile whose output
-# exists is skipped, so the script resumes where it stopped; the prototype never overwrites one.
-# The comparison, sensitivity and figure files are made again on every run.
+# own implementation of the fixes against the prototype; with KT_FIX as well, check the variance
+# rule's fix for the zones' edges against KT_NEW. A reduction or profile whose output exists is
+# skipped, so the script resumes where it stopped; the prototype never overwrites one. The
+# comparison, sensitivity and figure files are made again on every run.
 #
 #   KT_SRC   directory holding the klip_tpe package with bf99474's code
 #   RUN_DIR  the run folder: annulus02/annulus_done.json, results.jsonl, run_setup.json,
 #            coverage.fits and pixel_mask.fits
 #   INPUTS   the run's inputs folder: manifest.json and the winner's cubes, angles and PSFs
 #   OUT      output folder, made if missing
-#   KT_NEW   optional: directory holding the klip_tpe package at 1a42207 or later
+#   KT_NEW   optional: directory holding the klip_tpe package at 1a42207
+#   KT_FIX   optional, with KT_NEW: the klip_tpe package at cb3e316 or later (the variance rule's fix)
 #
 # Each reduction takes about a minute on two threads and needs about 3 GB of memory.
 set -euo pipefail
 
-if [ "$#" -ne 4 ] && [ "$#" -ne 5 ]; then
-    sed -n '2,19p' "$0"
+if [ "$#" -lt 4 ] || [ "$#" -gt 6 ]; then
+    sed -n '2,21p' "$0"
     exit 2
 fi
 KT_SRC=$1
@@ -27,6 +29,7 @@ RUN_DIR=$2
 INPUTS=$3
 OUT=$4
 KT_NEW=${5:-}
+KT_FIX=${6:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PROTO="${HERE:?}/edge_fix_prototype.py"
 mkdir -p "${OUT:?}"
@@ -157,4 +160,41 @@ if [ -n "${KT_NEW}" ]; then
         --labels base kt_old2 ktn_cov ktn_iv
     python3 "${PROTO:?}" pixdiff --run-dir "${RUN_DIR:?}" --annulus 2 --out "${OUT:?}" \
         --pairs kt_old2:run kt_old2:base kt_old:kt_old2 kta_cov:mkn_cov kta_iv:mkn_pix kt_cov:kta_cov kt_iv:kta_iv
+fi
+
+# the variance rule's fix for the zones' own edges (KT_FIX, cb3e316 or later): the old rules must still
+# give the run's image to the bit, and the new rules may differ from KT_NEW's only near the edges of the
+# zone KLIP reduced, 4 px beyond the annulus on each side here
+if [ -n "${KT_FIX}" ]; then
+    if [ -z "${KT_NEW}" ]; then
+        echo "KT_FIX needs KT_NEW: it is checked against KT_NEW's images" >&2
+        exit 2
+    fi
+    fixr=(reduce --kt-src "${KT_FIX:?}" --run-dir "${RUN_DIR:?}" --annulus 2 --inputs "${INPUTS:?}" --out "${OUT:?}"
+          --workers 2 --variant base)
+    if [ ! -e "${OUT:?}/kf_old2_clean.fits" ]; then
+        python3 "${PROTO:?}" "${fixr[@]}" "${old_rules[@]}" --label kf_old2 --combine scalar \
+            --param klip_nan_fit=zero --param nw_var=all --inject
+    fi
+    for spec in kf_cov:coverage kf_iv:inverse_variance; do
+        label=${spec%%:*}
+        mode=${spec#*:}
+        if [ ! -e "${OUT:?}/${label}_clean.fits" ]; then
+            python3 "${PROTO:?}" "${fixr[@]}" "${fixes[@]}" --label "${label}" --combine "${mode}" --inject
+        fi
+        for rot in 20 40; do
+            if [ ! -e "${OUT:?}/${label}_inj_r${rot}.fits" ]; then
+                python3 "${PROTO:?}" "${fixr[@]}" "${fixes[@]}" --label "${label}" --combine "${mode}" \
+                    --inject --inj-tag "inj_r${rot}" --rotate-sources "${rot}" --skip-clean
+            fi
+        done
+    done
+    python3 "${PROTO:?}" pixdiff --run-dir "${RUN_DIR:?}" --annulus 2 --out "${OUT:?}" --prefix pixdiff_kt4037613 \
+        --margin 5 --thresholds 0 0.01 0.1 1 --pairs kf_old2:run kf_old2:base kf_cov:kt_cov kf_iv:kt_iv
+    python3 "${PROTO:?}" sensitivity --kt-src "${KT_FIX:?}" --run-dir "${RUN_DIR:?}" --annulus 2 --out "${OUT:?}" \
+        --prefix sensitivity_kt4037613 --labels base kt_cov kt_iv kf_cov kf_iv --tags inj inj_r20 inj_r40 \
+        --counts base:base_pix --names "base:KLIP-TPE bf99474" --names "kt_cov:1a42207 Coverage" \
+        --names "kt_iv:1a42207 Inverse Var." --names "kf_cov:4037613 Coverage" --names "kf_iv:4037613 Inverse Var."
+    python3 "${PROTO:?}" ktsnr --kt-src "${KT_FIX:?}" --run-dir "${RUN_DIR:?}" --annulus 2 --out "${OUT:?}" \
+        --prefix ktsnr_kt4037613 --labels base ktn_cov ktn_iv kf_cov kf_iv
 fi
