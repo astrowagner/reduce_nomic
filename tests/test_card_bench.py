@@ -127,14 +127,48 @@ def test_smi_utilization_reads_the_log(tmp_path):
     assert cb.smi_utilization(str(tmp_path / "none.csv")) == (None, 0)
 
 
-def test_parse_args_rules():
-    """The card needs --device; the levels must hold 1; they come out sorted and once each."""
-    base = ["--kt-src", "k", "--run-dir", "r", "--inputs", "i", "--annulus", "2", "--out", "o"]
+def fake_kt(tmp_path, commit=None):
+    """Return a directory holding an empty ``klip_tpe`` package, with a ``KLIP_TPE_COMMIT`` file if given.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        pytest's temporary directory.
+    commit : str or None, default None
+        The commit written to ``KLIP_TPE_COMMIT``; None writes no file.
+
+    Returns
+    -------
+    str
+        The directory.
+    """
+    kt = tmp_path / "kt"
+    (kt / "klip_tpe").mkdir(parents=True)
+    (kt / "klip_tpe" / "__init__.py").write_text("")
+    if commit is not None:
+        (kt / "KLIP_TPE_COMMIT").write_text(commit + "\n")
+    return str(kt)
+
+
+def test_parse_args_rules(tmp_path):
+    """--kt-src must hold klip_tpe; the card needs --device; the levels must hold 1, sorted, once each."""
+    kt = fake_kt(tmp_path)
+    base = ["--kt-src", kt, "--run-dir", "r", "--inputs", "i", "--annulus", "2", "--out", "o"]
     with pytest.raises(SystemExit):
         cb.parse_args(base)
     with pytest.raises(SystemExit):
         cb.parse_args(base + ["--device", "GPU-x", "--levels", "2", "4"])
+    with pytest.raises(SystemExit):
+        cb.parse_args(["--kt-src", str(tmp_path / "none")] + base[2:] + ["--backend", "numpy"])
     a = cb.parse_args(base + ["--device", "GPU-x", "--levels", "6", "1", "2", "2"])
-    assert a.levels == [1, 2, 6] and a.bin == 1 and a.kind == "inj"
+    assert a.levels == [1, 2, 6] and a.bin == 1 and a.kind == "inj" and a.kt_src == kt
     a = cb.parse_args(base + ["--backend", "numpy"])
     assert a.device is None
+
+
+def test_kt_commit_from_the_stamp_or_none(tmp_path):
+    """A git archive copy reports its stamp; a plain folder, even inside a repository, reports None."""
+    assert cb.kt_commit(fake_kt(tmp_path / "a", "da28d062f2f1845dc0f5503873e2a6d5c3252a11")) == \
+        "da28d062f2f1845dc0f5503873e2a6d5c3252a11"
+    assert cb.kt_commit(fake_kt(tmp_path / "b")) is None
+    assert cb.kt_commit(os.path.join(HERE, "..", "analysis")) is None      # inside reduce_nomic's checkout

@@ -39,7 +39,8 @@ python card_bench.py --kt-src DIR --run-dir RUN --inputs DIR --annulus N --devic
     [--smi-interval 1] [--cpu-threads 8] [--no-cpu-check] [--param KEY=VALUE]... [--allow-busy]
     [--backend {cupy,numpy}]
 
-``--kt-src`` is a directory holding the ``klip_tpe`` package (``da28d06`` or later), ``--run-dir`` the
+``--kt-src`` is a directory holding the ``klip_tpe`` package (``da28d06`` or later: a checkout, or a
+copy made with ``git archive`` beside a ``KLIP_TPE_COMMIT`` file naming its commit), ``--run-dir`` the
 finished run, ``--inputs`` its input folder (with ``manifest.json``), N the annulus counted from 1,
 ``--device`` the card as ``CUDA_VISIBLE_DEVICES`` and ``nvidia-smi -i`` take it (its UUID, so both
 agree on the card). The script refuses to start when ``nvidia-smi`` lists a compute process on the
@@ -598,7 +599,11 @@ def compare_images(card_img, cpu_img):
 # ----------------------------------------------------------------------------- the report
 
 def kt_commit(kt_src):
-    """Return the git commit of the klip-tpe checkout, or None.
+    """Return the klip-tpe commit of the package directory, or None.
+
+    A copy made with ``git archive`` carries its commit in a ``KLIP_TPE_COMMIT`` file; a checkout is
+    asked with git, but only when ``kt_src`` is the repository's own top level, so a folder inside some
+    other repository does not report that repository's commit.
 
     Parameters
     ----------
@@ -608,8 +613,17 @@ def kt_commit(kt_src):
     Returns
     -------
     str or None
-        The commit's hash, with "+dirty" when the checkout has changes.
+        The commit's hash: the file's first line, or git's, with "+dirty" when the checkout has
+        changes to tracked files.
     """
+    stamp = os.path.join(kt_src, "KLIP_TPE_COMMIT")
+    if os.path.isfile(stamp):
+        with open(stamp) as f:
+            line = f.readline().strip()
+        return line or None
+    top = run_text(["git", "-C", kt_src, "rev-parse", "--show-toplevel"])
+    if not top or os.path.realpath(top.strip()) != os.path.realpath(kt_src):
+        return None
     sha = run_text(["git", "-C", kt_src, "rev-parse", "HEAD"])
     if not sha:
         return None
@@ -754,6 +768,9 @@ def parse_args(argv=None):
     ap.add_argument("--allow-busy", action="store_true", help="start even with compute processes on the card")
     ap.add_argument("--backend", choices=("cupy", "numpy"), default="cupy", help="numpy: a dry run on the host")
     a = ap.parse_args(argv)
+    a.kt_src = os.path.abspath(a.kt_src)
+    if not os.path.isfile(os.path.join(a.kt_src, "klip_tpe", "__init__.py")):
+        ap.error(f"--kt-src {a.kt_src} holds no klip_tpe package (klip_tpe/__init__.py)")
     if a.backend == "cupy" and not a.device:
         ap.error("--device is required with the card: give its UUID (nvidia-smi -L lists them)")
     if 1 not in a.levels or any(k < 1 for k in a.levels):
@@ -817,9 +834,9 @@ def main(argv=None):
         rep["level_runs"].append({"k": k, "errors": lv["errors"], "smi_mean": mean, "smi_n": n,
                                   "ready": {str(i): r for i, r in sorted(lv["ready"].items())},
                                   "jobs": lv["jobs"]})
-        print(f"  {k} at once: {s['jobs']} jobs" + (f", {s['median_s']:.3f} s a job, {s['throughput']:.3f} jobs/s"
-                                                     if s["jobs"] else "") + (f"; {lv['errors']}" if lv["errors"] else ""),
-              flush=True)
+        print(f"  {k} at once: {s['jobs']} job{'s' if s['jobs'] != 1 else ''}"
+              + (f", {s['median_s']:.3f} s a job, {s['throughput']:.3f} jobs/s" if s["jobs"] else "")
+              + (f"; {lv['errors']}" if lv["errors"] else ""), flush=True)
     rep["serial_bound"] = serial_bound(rep["levels"])
     shas = {r[4] for lv in rep["level_runs"] for r in lv["jobs"]} | \
         {r["sha1"] for lv in rep["level_runs"] for r in lv["ready"].values()}
