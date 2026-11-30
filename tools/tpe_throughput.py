@@ -446,8 +446,11 @@ def main(argv=None):
 
     Returns
     -------
-    None
-        The report goes to standard output, and to the ``--out`` file when given.
+    report : text on standard output
+        The report (:func:`report`).
+    out_file : text file [--out given]
+        The same report and a newline, written to the ``--out`` path. An existing file is left as it was,
+        and FileExistsError is raised after the report has gone to standard output.
     """
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("run_dir", help="the run folder (relative to its parent, see the module doc)")

@@ -85,6 +85,8 @@ def parse(kt_src, rest):
         The parsed command line.
     where : str
         The ``klip_tpe/cli.py`` the parser came from.
+    sys.path : list of str (changed)
+        ``kt_src`` put first, so this process imports ``klip_tpe`` from it from then on.
     """
     sys.path.insert(0, kt_src)
     from klip_tpe import cli
@@ -102,7 +104,12 @@ def main(argv=None):
     Returns
     -------
     status : int
-        0 when the command line parsed.
+        0 when the command line parsed, 2 when it did not.
+    report : text on standard output [status 0]
+        The parser's file, the linked bases and one ``name: value`` line for each setting in :data:`FIELDS`
+        that the parsed command line holds.
+    error : text on standard error [status 2]
+        One "does not parse" line, after argparse's own usage and error.
     """
     ap = argparse.ArgumentParser(description="Parse a captured klip-tpe command line with a given klip-tpe.")
     ap.add_argument("--kt-src", required=True, help="directory holding the klip_tpe package to parse with")
