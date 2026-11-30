@@ -10,8 +10,9 @@ Reads a run folder and, when given, the file its output went to, and prints a te
 - from ``card_shares.jsonl`` (a line at each re-balance of ``--gpu-share auto`` that
   changes the share), per window between two consecutive re-balances of one annulus: the
   seconds per trial, the fraction of the window the CPU workers and the card workers were
-  busy, their mean seconds per job, the card's share of the injected draws and the jobs
-  per trial;
+  busy, their mean seconds per job, the card's share (of the injected draws under
+  ``--gpu-place split``, of the trials under ``whole``), the placement and the jobs per
+  trial;
 - from the log: the parallel and card set-up lines, the "worker memory" lines and the
   main-process accounting KLIP-TPE prints at each annulus end, and the number of listed
   card jobs that did not fit a card worker's memory and went to the CPU.
@@ -210,6 +211,27 @@ def segment_rates(finish, starts, max_gap):
     return out
 
 
+def job_counts(side):
+    """Return one side's job counts from a ``card_shares.jsonl`` line.
+
+    Parameters
+    ----------
+    side : dict or None
+        The line's ``cpu``, or one entry of its ``cards``.
+
+    Returns
+    -------
+    tuple of (int, float, int) or None
+        ``jobs``, ``busy_s`` (the seconds the workers spent on jobs in the window) and
+        ``workers``. None for a card out of the run (``null`` in ``cards``) and for an
+        entry without job counts: KLIP-TPE before 6e7cf45 balanced whole trials on their
+        mean times (``trials``, ``mean_s``) and wrote only those.
+    """
+    if not isinstance(side, dict) or "jobs" not in side or "busy_s" not in side:
+        return None
+    return int(side["jobs"]), float(side["busy_s"]), int(side.get("workers") or 0)
+
+
 def share_windows(entries, max_window):
     """Measure each window between two consecutive re-balances of one annulus.
 
@@ -218,9 +240,13 @@ def share_windows(entries, max_window):
     entries : list of dict
         Lines of ``card_shares.jsonl``, in file order. Each has ``annulus`` (counted from
         1), ``after_trials``, ``trials`` (trials since the previous re-balance), ``shares``
-        (percent of the injected draws, one per card), ``time``, ``cpu`` and ``cards``.
-        ``cpu`` and each card are dicts of ``jobs``, ``busy_s`` (the seconds the workers
-        spent on jobs in the window) and ``workers``.
+        (percent, one per card), ``time``, ``cpu`` and ``cards``, and ``place``
+        (``"whole"`` or ``"split"``) when KLIP-TPE wrote one. Under split placement a share
+        is of the injected draws, and ``cpu`` and each card are dicts of ``jobs``,
+        ``busy_s`` (the seconds the workers spent on jobs in the window) and ``workers``.
+        Under whole trials a share is of the trials, and since 6e7cf45 ``cpu`` and each card
+        hold the same counts beside ``trials`` and ``mean_s``, and a card out of the run is
+        None.
     max_window : float
         Longest window kept, in seconds; a longer one spans a stop.
 
@@ -229,15 +255,17 @@ def share_windows(entries, max_window):
     list of dict
         One per kept window: ``annulus``, ``after_trials``, ``end`` (datetime of the
         closing re-balance), ``s_trial``, ``cpu_busy`` and ``card_busy`` (fractions of the
-        window, the cards summed), ``cpu_s_job`` and ``card_s_job`` (mean seconds per job,
-        None without jobs), ``share`` (the first card's percent), ``jobs_trial`` and
-        ``cpu_workers``.
+        window, the cards in the run summed), ``cpu_s_job`` and ``card_s_job`` (mean seconds
+        per job, None without jobs), ``share`` (the first card's percent), ``place``
+        (``"split"`` for a line without one, as KLIP-TPE wrote before whole trials),
+        ``jobs_trial`` and ``cpu_workers``.
 
     Notes
     -----
     KLIP-TPE writes a line only when the share changes, and each line measures only the
     last ``trials`` trials. A window is kept only when the two lines are that many trials
-    apart, so that the measurement covers the whole window.
+    apart, so that the measurement covers the whole window. A window closed by a line
+    without job counts (:func:`job_counts`) is left out.
     """
     out = []
     for a, b in zip(entries, entries[1:]):
@@ -246,25 +274,30 @@ def share_windows(entries, max_window):
         if None not in (a.get("after_trials"), b.get("after_trials"), b.get("trials")) \
                 and b["after_trials"] - a["after_trials"] != b["trials"]:
             continue
+        cpu = job_counts(b.get("cpu"))
+        if cpu is None:
+            continue
         end = parse_time(b["time"])
         dt = (end - parse_time(a["time"])).total_seconds()
         if dt <= 0 or dt > max_window:
             continue
-        cpu, cards = b["cpu"], b.get("cards") or []
-        card_jobs = sum(c["jobs"] for c in cards)
-        card_busy_s = sum(c["busy_s"] for c in cards)
-        card_workers = sum(c["workers"] for c in cards)
+        cpu_jobs, cpu_busy_s, cpu_workers = cpu
+        cards = [c for c in (job_counts(s) for s in (b.get("cards") or [])) if c is not None]
+        card_jobs = sum(c[0] for c in cards)
+        card_busy_s = sum(c[1] for c in cards)
+        card_workers = sum(c[2] for c in cards)
         trials = b.get("trials") or 1
         out.append({
             "annulus": b["annulus"], "after_trials": b.get("after_trials"), "end": end,
             "s_trial": dt / trials,
-            "cpu_busy": cpu["busy_s"] / (cpu["workers"] * dt) if cpu["workers"] else 0.0,
+            "cpu_busy": cpu_busy_s / (cpu_workers * dt) if cpu_workers else 0.0,
             "card_busy": card_busy_s / (card_workers * dt) if card_workers else 0.0,
-            "cpu_s_job": cpu["busy_s"] / cpu["jobs"] if cpu["jobs"] else None,
+            "cpu_s_job": cpu_busy_s / cpu_jobs if cpu_jobs else None,
             "card_s_job": card_busy_s / card_jobs if card_jobs else None,
             "share": (b.get("shares") or [None])[0],
-            "jobs_trial": (cpu["jobs"] + card_jobs) / trials,
-            "cpu_workers": cpu["workers"],
+            "place": b.get("place") or "split",
+            "jobs_trial": (cpu_jobs + card_jobs) / trials,
+            "cpu_workers": cpu_workers,
         })
     return out
 
@@ -371,11 +404,14 @@ def report(run_dir, log=None, window=100, starts=DEFAULT_SEGMENTS, every=1, max_
     if os.path.exists(shares_path):
         entries, n_bad = read_jsonl(shares_path)
         wins = share_windows(entries, max_window)
+        n_times = sum(1 for e in entries if job_counts(e.get("cpu")) is None)
         lines.append("")
-        lines.append(f"Card re-balances: {len(entries)} lines ({n_bad} unparsable), {len(wins)} windows "
-                     f"between two of one annulus (busy = share of the window the workers spent on jobs)")
+        lines.append(f"Card re-balances: {len(entries)} lines ({n_bad} unparsable, {n_times} with trial times "
+                     f"and no job counts), {len(wins)} windows between two of one annulus (busy = share of "
+                     f"the window the workers spent on jobs; share % of the draws under split, of the "
+                     f"trials under whole)")
         lines.append("  ann  after   end       s/trial  CPU busy (procs, s/job)  card busy (s/job)  "
-                     "share %  jobs/trial")
+                     "share %  place  jobs/trial")
         by_ann = {}
         for w in wins:
             by_ann.setdefault(w["annulus"], []).append(w)
@@ -388,7 +424,7 @@ def report(run_dir, log=None, window=100, starts=DEFAULT_SEGMENTS, every=1, max_
                     f"  {ann:3d}  {w['after_trials']:5d}   {w['end']:%H:%M:%S}  {w['s_trial']:7.2f}"
                     f"  {100 * w['cpu_busy']:7.0f}% ({w['cpu_workers']:3d}, {_fmt(w['cpu_s_job'], '5.1f')})"
                     f"     {100 * w['card_busy']:5.0f}% ({_fmt(w['card_s_job'], '4.2f')})"
-                    f"     {_fmt(w['share'], '5.1f')}  {w['jobs_trial']:10.1f}")
+                    f"     {_fmt(w['share'], '5.1f')}  {w['place']:5s}  {w['jobs_trial']:10.1f}")
     if log is not None:
         lines.append("")
         picked, n_fallback = log_lines(log)

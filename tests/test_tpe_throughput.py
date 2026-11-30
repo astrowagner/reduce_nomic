@@ -159,6 +159,67 @@ def test_share_windows_busy_fractions_and_per_job_times():
     assert w["card_s_job"] == pytest.approx(0.4)
     assert w["jobs_trial"] == pytest.approx(10.0)
     assert w["share"] == 88.5 and w["cpu_workers"] == 24
+    assert w["place"] == "split"
+
+
+def whole(annulus, after, time, cpu_jobs, cpu_busy, cards, share_pct=50.0):
+    """Return one re-balance line of ``card_shares.jsonl`` under whole trials, as klip-tpe 6e7cf45 writes it.
+
+    Parameters
+    ----------
+    annulus : int
+        Annulus, counted from 1.
+    after : int
+        Trials of the annulus done at the re-balance.
+    time : str
+        Time stamp, as KLIP-TPE writes it.
+    cpu_jobs : int
+        Jobs the 48 CPU workers finished in the window.
+    cpu_busy : float
+        Seconds the CPU workers spent on jobs in the window.
+    cards : list of tuple of (int, float) or None
+        Each card's jobs and busy seconds in the window, with one worker; None for a card out of the run.
+    share_pct : float, default 50.0
+        The first card's share of the trials, in percent.
+
+    Returns
+    -------
+    dict
+        The line's fields.
+    """
+    return {"annulus": annulus, "after_trials": after, "place": "whole", "shares": [share_pct],
+            "previous": [share_pct], "trials": 25,
+            "cpu": {"jobs": cpu_jobs, "busy_s": cpu_busy, "workers": 48, "trials": 15, "mean_s": None},
+            "cards": [None if c is None else {"jobs": c[0], "busy_s": c[1], "workers": 1, "passed": 1.0,
+                                              "trials": 10, "mean_s": 300.0} for c in cards],
+            "balanced": [40.0], "time": time}
+
+
+def test_share_windows_read_whole_trials_and_skip_a_card_out_of_the_run():
+    """A 100 s window under whole trials, a second card out: 0.25 CPU busy, 0.5 card busy, 12 s and 2.5 s a job."""
+    entries = [whole(1, 25, "2026-11-29T18:00:00-0700", 1, 1.0, [(1, 1.0), None]),
+               whole(1, 50, "2026-11-29T18:01:40-0700", 100, 1200.0, [(20, 50.0), None], share_pct=43.0)]
+    wins = tt.share_windows(entries, 1800.0)
+    assert len(wins) == 1
+    w = wins[0]
+    assert w["place"] == "whole" and w["share"] == 43.0 and w["cpu_workers"] == 48
+    assert w["s_trial"] == pytest.approx(4.0)
+    assert w["cpu_busy"] == pytest.approx(0.25)
+    assert w["card_busy"] == pytest.approx(0.5)
+    assert w["cpu_s_job"] == pytest.approx(12.0)
+    assert w["card_s_job"] == pytest.approx(2.5)
+    assert w["jobs_trial"] == pytest.approx(4.8)
+
+
+def test_share_windows_leave_out_lines_with_trial_times_only():
+    """Lines from klip-tpe before 6e7cf45 under whole trials hold only trial times: no window, no error."""
+    old = [{"annulus": 1, "after_trials": 26 + 25 * i, "place": "whole", "shares": [50.0], "trials": 25,
+            "cpu": {"trials": 15, "mean_s": 120.0}, "cards": [{"trials": 10, "mean_s": 90.0}],
+            "time": f"2026-11-29T12:2{i}:00-0700"} for i in range(3)]
+    assert tt.share_windows(old, 1800.0) == []
+    assert tt.job_counts(old[0]["cpu"]) is None and tt.job_counts(None) is None
+    split_after = share(1, 101, "2026-11-29T12:23:00-0700", 100, 600.0, 150, 60.0)
+    assert tt.share_windows(old + [split_after], 1800.0)[0]["place"] == "split"
 
 
 def test_log_lines_select_keep_repeats_once_and_count_fallbacks(tmp_path):
@@ -196,6 +257,7 @@ def test_main_writes_the_report_and_refuses_to_overwrite(tmp_path, capsys):
     text = out.read_text()
     assert "Annulus 1: 120 evaluations" in text and "Annulus 2: 60 evaluations" in text
     assert "median 2.00" in text and "23:00:50" in text and "96 worker processes" in text
+    assert "0 with trial times and no job counts" in text and " split " in text
     assert capsys.readouterr().out.strip() == text.strip()
     with pytest.raises(FileExistsError):
         tt.main([str(run), "--out", str(out)])
