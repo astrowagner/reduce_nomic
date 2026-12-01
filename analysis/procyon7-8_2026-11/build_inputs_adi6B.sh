@@ -17,7 +17,12 @@
 #   * every binned frame; bin, filter, angsep and anglemax linked across the partitions; 16 trials
 #     in flight;
 #   * a 660 px cut of every binned frame, kept with its NaN past the detector's edge (--keep-nan),
-#     --min-coverage 0.5 and every annulus edge padded (--edge-padding all), as the annB run had;
+#     and every annulus edge padded (--edge-padding all), as the annB run had;
+#   * --min-coverage 0.4 (Kevin, 2026-11-30 about 20:00 MST, against outerB's 0.5). The star sat 108-132 px
+#     from the detector's edge (finite within that half-width in every frame), so chop B never has
+#     data at Procyon B and chop A always does: coverage 0.50 there in all three sets. At 0.5 only
+#     18-34 %, 15-28 % and 13-24 % of the circles at 4.5, 5.0 and 5.5" would be usable, at 0.4
+#     93-99 %, 78-83 % and 50-71 % (Procyon_7 and Procyon_8; position_coverage.py on these inputs);
 #   * for klip-tpe 5ac7396 or later, which crops each reduction's frames to its zone (on for new
 #     runs) with the NaN-aware high-pass it turns on for frames with NaN.
 # The partitions: Procyon_7 (Procyon_20220218) left_A and left_B; Procyon_8 (Procyon_20220219)
@@ -52,7 +57,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]:?}")" && pwd)"
 TOOL="${HERE:?}/../../tools/klip_tpe_inputs.py"
 test -f "${TOOL:?}"
 
-common=(--tag adi6B --sides left --half 330 --keep-nan --min-coverage 0.5 --edge-padding all
+common=(--tag adi6B --sides left --half 330 --keep-nan --min-coverage 0.4 --edge-padding all
         --ann-edges 0 39.11 83.80 139.66 195.53 251.40 307.26
         --n-iter 10000 10000 5000 2500 2500 2500 --n-init 500 500 250 125 125 125 --use-contrast 5e-4
         --link bin filter angsep anglemax --batch 16 --command-archive "${COMMAND_ARCHIVE:?}")

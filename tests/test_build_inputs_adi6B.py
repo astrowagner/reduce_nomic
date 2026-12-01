@@ -76,7 +76,7 @@ def test_three_sets_with_the_planned_options(tmp_path):
     assert r.returncode == 0, r.stderr
     run_opts = ("--ann-edges 0 39.11 83.80 139.66 195.53 251.40 307.26 --n-iter 10000 10000 5000 2500 2500 2500 "
                 "--n-init 500 500 250 125 125 125 \\")
-    start_opts = "--use-contrast 5e-4 --min-coverage 0.5 --batch 16 --edge-padding all \\"
+    start_opts = "--use-contrast 5e-4 --min-coverage 0.4 --batch 16 --edge-padding all \\"
     for folder, names in (("Procyon_20220218", "left_A left_B"), ("Procyon_20220219", "left_A left_B"),
                           ("Procyon_20220218-20220219", "P7_left_A P7_left_B P8_left_A P8_left_B")):
         kt = os.path.join(root, folder, "klip_tpe")
@@ -94,7 +94,7 @@ def test_three_sets_with_the_planned_options(tmp_path):
         for name in ("run_adi6B.sh", "run_adi6B_smoke.sh", "resume_adi6B.sh"):
             assert subprocess.run(["bash", "-n", os.path.join(kt, name)]).returncode == 0, (folder, name)
         man = json.load(open(os.path.join(kt, "inputs_adi6B", "manifest.json")))
-        assert man["half"] == 330 and man["keep_nan"] is True and man["min_coverage"] == 0.5
+        assert man["half"] == 330 and man["keep_nan"] is True and man["min_coverage"] == 0.4
         assert man["edge_padding"] == "all" and man["use_contrast"] == [5e-4] and man["known"] is None
         assert man["batch"] == 16 and man["link"]["bases"] == ["bin", "filter", "angsep", "anglemax"]
     assert json.load(open(os.path.join(root, "Procyon_20220218-20220219", "klip_tpe", "inputs_adi6B",
