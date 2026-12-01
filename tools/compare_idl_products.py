@@ -29,6 +29,11 @@ It prints, per side and chop:
   minimum and count;
 * the clean selection: the share of IDL clean bins with a port clean bin within 0.01 degrees,
   and the reverse;
+* the clean selection bin by bin (``paired_clean``): the port and IDL bins that are each
+  other's nearest in angle and within 0.05 degrees, counted by which cleans keep them (both,
+  neither, the port's only, the IDL's only). When a pre-clean has rejected slightly different
+  frames, the two versions' bins hold different frames and their angles differ by a fraction of
+  a bin, so the 0.01 degree overlap above undercounts the agreement and this count measures it;
 * the centering consistency of each version: the core center of every binned frame (a
   Gaussian fit to its central 128 x 128 pixels, ``core_centroids``), its median, its robust
   scatter (1.4826 x the median absolute deviation) and the share of bins more than 0.5 pixel
@@ -42,6 +47,26 @@ Usage: compare_idl_products.py PORT_DIR IDL_DIR NIGHT [--idl-night NAME] [--side
 NIGHT is the prefix of the port's products, the night folder's name when they were made; the IDL
 products carry the folder's name before the 2026-11-20 renaming (``Procyon_13`` for
 ``Procyon_20230205``), given with ``--idl-night`` when it differs.
+
+Parameters
+----------
+PORT_DIR : str
+    Folder of the port's products, the night's ``reduced_py``.
+IDL_DIR : str
+    Folder of the IDL predecessor's products, the night's ``IDL/reduced`` or ``reduced``.
+NIGHT : str
+    Prefix of the port's products, e.g. ``Procyon_20220218``.
+--idl-night : str, default NIGHT
+    Prefix of the IDL products, e.g. ``Procyon_7``.
+--sides : str list, default left right
+    Sides to compare, ``left`` and/or ``right``.
+--worst : int, default 0
+    Number of lowest-correlation frame pairs to list per side and chop.
+
+Returns
+-------
+stdout : text
+    One block per side and chop with the lines listed above.
 """
 import argparse
 import os
@@ -143,7 +168,26 @@ def gauss_fit(img: np.ndarray, half: int = 20) -> Tuple[float, float, float]:
     ok = np.isfinite(sub)
 
     def model(xy, amp, x0, y0, sig, off):
-        """Circular Gaussian plus constant at the points xy = (x, y)."""
+        """Evaluate a circular Gaussian plus constant at a set of points.
+
+        Parameters
+        ----------
+        xy : tuple of ndarray, each shape (m,)
+            x and y of the m points, image pixels.
+        amp : float
+            Peak above the constant, image units.
+        x0, y0 : float
+            Center, image pixels.
+        sig : float
+            Gaussian sigma, pixels.
+        off : float
+            Constant, image units.
+
+        Returns
+        -------
+        f : ndarray, shape (m,)
+            Model values at the points.
+        """
         return amp * np.exp(-((xy[0] - x0) ** 2 + (xy[1] - y0) ** 2) / (2 * sig ** 2)) + off
 
     p0 = (float(np.nanmax(sub)), float(ix), float(iy), 8.0, 0.0)
@@ -221,6 +265,51 @@ def nearest(a: np.ndarray, b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     lo, hi = bs[pos - 1], bs[np.minimum(pos, bs.size - 1)]
     pick = np.where(np.abs(a - lo) <= np.abs(a - hi), pos - 1, np.minimum(pos, bs.size - 1))
     return order[pick], np.abs(a - bs[pick])
+
+
+def paired_clean(pa: np.ndarray, ia: np.ndarray, pcl: np.ndarray, icl: np.ndarray,
+                 tol: float = 0.05) -> Tuple[int, int, int, int]:
+    """Count how the two cleans treat the bins that pair up in parallactic angle.
+
+    A port bin and an IDL bin pair when each is the other's nearest in angle and they are less
+    than ``tol`` apart. A bin is kept by its version's clean when its angle is among that
+    version's clean angles, within 1e-4 degrees.
+
+    Parameters
+    ----------
+    pa : ndarray, shape (m,)
+        Port binned angles, degrees, where m is the number of port bins.
+    ia : ndarray, shape (k,)
+        IDL binned angles, degrees, where k is the number of IDL bins.
+    pcl : ndarray, shape (p,)
+        Port clean angles, degrees, a subset of pa, where p is the number of port clean bins.
+    icl : ndarray, shape (q,)
+        IDL clean angles, degrees, a subset of ia, where q is the number of IDL clean bins.
+    tol : float, default 0.05
+        Angle difference below which a mutual-nearest pair counts, degrees.
+
+    Returns
+    -------
+    both : int
+        Pairs that both cleans keep.
+    neither : int
+        Pairs that neither clean keeps.
+    port_only : int
+        Pairs that only the port's clean keeps.
+    idl_only : int
+        Pairs that only the IDL's clean keeps.
+    """
+    pa, ia = np.asarray(pa, dtype=float).ravel(), np.asarray(ia, dtype=float).ravel()
+    pcl, icl = np.asarray(pcl, dtype=float).ravel(), np.asarray(icl, dtype=float).ravel()
+    if pa.size == 0 or ia.size == 0:
+        return 0, 0, 0, 0
+    j, d = nearest(pa, ia)
+    back, _ = nearest(ia, pa)
+    sel = (d < tol) & (back[j] == np.arange(pa.size))
+    pk = nearest(pa, pcl)[1] < 1e-4 if pcl.size else np.zeros(pa.size, dtype=bool)
+    ik = nearest(ia, icl)[1] < 1e-4 if icl.size else np.zeros(ia.size, dtype=bool)
+    p, q = pk[sel], ik[j[sel]]
+    return int(np.sum(p & q)), int(np.sum(~p & ~q)), int(np.sum(p & ~q)), int(np.sum(~p & q))
 
 
 def side_chop(port: str, idl: str, night: str, side: str, cn: int, worst: int = 0,
@@ -312,6 +401,12 @@ def side_chop(port: str, idl: str, night: str, side: str, cn: int, worst: int = 
         _, d2 = nearest(pcl, icl)
         out.append(f"  clean selection: {np.mean(d1 < 0.01):.1%} of IDL clean bins have a port clean bin within "
                    f"0.01 deg; {np.mean(d2 < 0.01):.1%} of port clean bins have an IDL one")
+    both, neither, ponly, ionly = paired_clean(pa, ia, pcl, icl)
+    npair = both + neither + ponly + ionly
+    if npair:
+        out.append(f"  clean selection bin by bin, {npair} bins paired within 0.05 deg (mutual nearest): both keep "
+                   f"{both}, neither {neither}, port only {ponly}, IDL only {ionly}; "
+                   f"agree {(both + neither) / npair:.1%}")
     return out
 
 
@@ -325,8 +420,8 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     Returns
     -------
-    None
-        Prints the report.
+    stdout : text
+        The report, one block per side and chop (``side_chop``).
     """
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("port_dir")
