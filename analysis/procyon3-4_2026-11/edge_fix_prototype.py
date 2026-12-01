@@ -508,6 +508,56 @@ def sources_of(rec, extra=None, rotate=0.0):
     return [Source(r, t, c) for r, t, c in source_rows(rec, extra, rotate)]
 
 
+def partition_notes(meta):
+    """Return the notes of an evaluation's partitions that a JSON file can hold.
+
+    Parameters
+    ----------
+    meta : dict
+        ``EvalImages.meta``: each partition's ``ReductionResult.meta``, by partition name.
+
+    Returns
+    -------
+    notes : dict
+        For each partition whose notes are a dict, its entries that are strings, numbers, booleans,
+        None, or lists and tuples of those (tuples as lists), such as ``frame_crop`` and
+        ``frame_crop_note``; numpy scalars become Python numbers. Other entries are left out.
+    """
+    def plain(v):
+        """Return v as a JSON value, or raise TypeError.
+
+        Parameters
+        ----------
+        v : object
+            A note's value.
+
+        Returns
+        -------
+        value : str, int, float, bool, None or list
+            v itself, a numpy scalar's Python number, or a list of such values.
+        """
+        if v is None or isinstance(v, (str, bool, int, float)):
+            return v
+        if isinstance(v, np.generic):
+            return v.item()
+        if isinstance(v, (list, tuple)):
+            return [plain(x) for x in v]
+        raise TypeError(type(v).__name__)
+
+    out = {}
+    for pid, m in (meta or {}).items():
+        if not isinstance(m, dict):
+            continue
+        keep = {}
+        for k, v in m.items():
+            try:
+                keep[str(k)] = plain(v)
+            except TypeError:
+                pass
+        out[str(pid)] = keep
+    return out
+
+
 def write_image(path, img, header):
     """Write an image or a stack to a new FITS file, refusing to overwrite.
 
@@ -669,14 +719,25 @@ def cmd_reduce(a):
 
     Returns
     -------
-    None
-        Writes ``LABEL_clean.fits`` and ``LABEL_clean_stack.fits`` (not with ``--skip-clean``) and,
-        with ``--inject``, ``LABEL_TAG.fits``, ``LABEL_TAG_stack.fits`` and the sources'
-        ``[rho_arcsec, theta_deg, contrast]`` rows in ``LABEL_sources.json`` (TAG ``inj``) or
-        ``LABEL_TAG_sources.json`` into ``--out``; LABEL is ``--label`` or the variant and TAG
-        ``--inj-tag``. With ``--pixcomb`` each pass also writes ``*_counts.fits``; with klip-tpe
-        1a42207 or later each pass writes its own noise map, ``*_noise.fits`` (`kt_noise_map`), and
-        ``--combine`` sets that code's partition combination.
+    LABEL_clean.fits, LABEL_clean_stack.fits : file
+        The clean image and the partitions' images in ``--out`` (not with ``--skip-clean``); LABEL is
+        ``--label`` or the variant.
+    LABEL_TAG.fits, LABEL_TAG_stack.fits : file
+        The same for the injected pass [``--inject``]; TAG is ``--inj-tag``.
+    LABEL_sources.json or LABEL_TAG_sources.json : file
+        The injected sources' ``[rho_arcsec, theta_deg, contrast]`` rows [``--inject``], the first name
+        for TAG ``inj``.
+    LABEL_PASS_counts.fits : file
+        Each pass' frame counts [``--pixcomb``]; PASS is ``clean`` or TAG.
+    LABEL_PASS_noise.fits, LABEL_PASS_noise05.fits : file
+        Each pass' noise map from klip-tpe's own model (`kt_noise_map`), at minimum coverage 0 and
+        0.05 [klip-tpe 1a42207 or later, without ``--pixcomb``]; ``--combine`` sets that code's
+        partition combination.
+    LABEL_PASS_notes.json : file
+        Each partition's notes on the pass (`partition_notes`), such as klip-tpe 5ac7396's
+        ``frame_crop`` [without ``--pixcomb``].
+    stdout : text
+        Each pass' time, finite fraction and combination, and the total time.
     """
     sys.path.insert(0, a.kt_src)
     install(a.variant)
@@ -731,6 +792,8 @@ def cmd_reduce(a):
                         dict(hdr_t, NOISEOF="klip_tpe.reducer.expected_noise, min_coverage 0"))
             write_image(os.path.join(a.out, f"{label}_{tag}_noise05.fits"), kt_noise_map(ev, 0.05),
                         dict(hdr_t, NOISEOF="klip_tpe.reducer.expected_noise, min_coverage 0.05"))
+        with open(os.path.join(a.out, f"{label}_{tag}_notes.json"), "x") as f:
+            json.dump(partition_notes(ev.meta), f, indent=1, sort_keys=True)
         print(f"{label} {tag}: {time.time() - t1:.0f} s, finite {np.isfinite(ev.image).mean():.3f}"
               + (f", combined {took}" if took is not None else ""))
     if a.inject:

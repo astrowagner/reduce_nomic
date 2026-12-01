@@ -528,6 +528,30 @@ def test_max_drop_in_the_start_scripts_and_weighting_in_all_three(tmp_path):
         assert not os.path.exists(os.path.join(kt, "inputs_bad"))
 
 
+def test_edge_padding_in_the_start_scripts_and_the_manifest(tmp_path):
+    """--edge-padding reaches the run and smoke scripts and the manifest, not the resume (the checkpoint holds it)."""
+    root = str(tmp_path)
+    _night(root, "Fake_20220101", 10)
+    base = [sys.executable, TOOL, root, "Fake_20220101", "--half", "40", "--psf-half", "10"]
+    kt = os.path.join(root, "Fake_20220101", "klip_tpe")
+    r = subprocess.run(base + ["--tag", "ep", "--min-coverage", "0.5", "--edge-padding", "all"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    for name in ("run_ep.sh", "run_ep_smoke.sh"):
+        sh = open(os.path.join(kt, name)).read()
+        assert " --min-coverage 0.5 --edge-padding all \\" in sh, name
+        assert subprocess.run(["bash", "-n", os.path.join(kt, name)]).returncode == 0, name
+    assert "--edge-padding" not in open(os.path.join(kt, "resume_ep.sh")).read()
+    assert json.load(open(os.path.join(kt, "inputs_ep", "manifest.json")))["edge_padding"] == "all"
+    r = subprocess.run(base + ["--tag", "plain"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "--edge-padding" not in open(os.path.join(kt, "run_plain.sh")).read()
+    assert json.load(open(os.path.join(kt, "inputs_plain", "manifest.json")))["edge_padding"] is None
+    r = subprocess.run(base + ["--tag", "bad", "--edge-padding", "inner"], capture_output=True, text=True)
+    assert r.returncode != 0
+    assert not os.path.exists(os.path.join(kt, "inputs_bad"))
+
+
 def test_known_sources_in_all_three_scripts_and_the_manifest(tmp_path):
     """--known reaches the run, smoke and resume scripts (a resume rebuilds the objective from them) and the manifest."""
     root = str(tmp_path)

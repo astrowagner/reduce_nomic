@@ -7,6 +7,7 @@ usage: python tools/klip_tpe_inputs.py ARCHIVE NIGHT [NIGHT ...] --tag TAG [--ou
        [--n-iter 400 400] [--n-init 60 60] [--n-remeasure 3] [--contrast0 1e-3] [--workers auto]
        [--use-contrast C ...] [--keep-nan] [--min-coverage F] [--link BASE ...] [--batch N]
        [--bin-max N] [--max-drop N] [--weighting equal|sqrt_texp] [--known RHO PA [--known RHO PA ...]]
+       [--edge-padding between|all]
 
 KLIP-TPE's generic adapter (``klip-tpe generic``) takes one registered cube, its derotation angles
 and a PSF template per partition, and optionally a reference cube (RDI). For each side and chop of
@@ -159,6 +160,12 @@ NIGHT : str, one or more
     configuration, so one partition alone (Procyon_4's annulus-1 winner, chop B only) cannot be
     reached; 3 allows it. KLIP-TPE reads it when a run starts, so it goes into the run and smoke
     scripts only, and the manifest records it (``max_drop``, None without it).
+--edge-padding : {"between", "all"}, optional
+    Which annulus edges KLIP-TPE pads (its ``--edge-padding``, default ``between``): ``between``
+    pads only the edges two annuli share, ``all`` every edge, the innermost and outermost
+    included, as the IDL predecessor does. KLIP-TPE records it when a run starts, so it goes into
+    the run and smoke scripts only, and the manifest records it (``edge_padding``, None without
+    it).
 --weighting : {"equal", "sqrt_texp"}, optional
     How the partitions' images are combined (KLIP-TPE's ``--weighting``, default ``equal``):
     ``sqrt_texp`` weights each by the square root of its exposure, which the generic adapter takes
@@ -190,7 +197,7 @@ inputs_<TAG>/ : files
     with NaN (``nan_within_cut`` per reference night, left out unless ``nan_kept``) or with the
     star off the center (``off_center``), the skipped partitions, the fixed injection contrasts
     (``use_contrast``, None when every annulus calibrates), ``keep_nan``, ``min_coverage``, ``link``,
-    ``batch``, ``bin_max``, ``max_drop``, ``weighting`` and ``known``, the science nights (``nights``, with
+    ``batch``, ``bin_max``, ``max_drop``, ``weighting``, ``known`` and ``edge_padding``, the science nights (``nights``, with
     ``labels``; ``night`` is FOLDER), and per partition its night and the frames kept with NaN within
     the cut (``frames_with_nan``) and the cut's NaN fraction (``nan_fraction``)); with ``--link``
     also ``klip_tpe_linked.py``.
@@ -410,6 +417,10 @@ def main(argv: Sequence[str]) -> int:
     -------
     status : int
         0 when at least one partition was written, 1 otherwise.
+    inputs_<TAG>/, run_<TAG>.sh, run_<TAG>_smoke.sh, resume_<TAG>.sh : file
+        Written under ``<ARCHIVE>/<FOLDER>/klip_tpe/``, as the module docstring's Returns lists them.
+    stdout : text
+        Notes on the partitions (frames left out or kept with NaN, partitions skipped) and the files written.
     """
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("archive")
@@ -443,6 +454,7 @@ def main(argv: Sequence[str]) -> int:
     ap.add_argument("--max-drop", type=int, default=None)
     ap.add_argument("--weighting", choices=["equal", "sqrt_texp"], default=None)
     ap.add_argument("--known", type=float, nargs=2, action="append", metavar=("RHO", "PA"), default=None)
+    ap.add_argument("--edge-padding", choices=["between", "all"], default=None)
     a = ap.parse_args(argv)
     if a.batch is not None and a.batch < 1:
         ap.error("--batch is a number of trials, at least 1")
@@ -486,6 +498,9 @@ def main(argv: Sequence[str]) -> int:
         extra_opts += f" --batch {a.batch}"
     if a.max_drop is not None:
         extra_opts += f" --max-drop {a.max_drop}"
+    if a.edge_padding is not None:
+        # a start option, as --max-drop: the run records it, and the resume takes it from the checkpoint
+        extra_opts += f" --edge-padding {a.edge_padding}"
     display = "--show" if a.display == "show" else "--no-display"
     nights = list(a.nights)
     if len(set(nights)) != len(nights):
@@ -520,7 +535,7 @@ def main(argv: Sequence[str]) -> int:
                       "use_contrast": use_contrast, "keep_nan": bool(a.keep_nan),
                       "min_coverage": a.min_coverage, "link": None, "batch": int(a.batch or 1),
                       "bin_max": a.bin_max, "max_drop": a.max_drop, "weighting": a.weighting,
-                      "known": known, "partitions": [], "skipped": []}
+                      "known": known, "edge_padding": a.edge_padding, "partitions": [], "skipped": []}
     cubes: List[str] = []
     angles: List[str] = []
     psfs: List[str] = []

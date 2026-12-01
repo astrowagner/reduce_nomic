@@ -279,6 +279,22 @@ def test_stage_profile_finds_a_noisy_rim():
     assert all(abs(prof[k][0]) < 0.2 for k in range(4, 20))
 
 
+def test_partition_notes_keeps_plain_entries():
+    """Keep each partition's JSON-ready notes, numpy scalars as numbers, and leave the rest out."""
+    meta = {"P4_left_A": {"frame_crop": [534, 534], "zone": (195.5, np.float32(251.25)), "k_used": np.int64(7),
+                          "frame_crop_note": "a bin had no data in the crop: the full frames",
+                          "noise": np.ones(3), "flag": True, "none": None},
+            "skipped": "not a dict"}
+    notes = efp.partition_notes(meta)
+    assert set(notes) == {"P4_left_A"}
+    got = notes["P4_left_A"]
+    assert got["frame_crop"] == [534, 534] and got["k_used"] == 7 and got["flag"] is True and got["none"] is None
+    assert got["zone"] == [195.5, 251.25]
+    assert "noise" not in got
+    assert json.loads(json.dumps(notes)) == notes
+    assert efp.partition_notes(None) == {}
+
+
 def test_write_image_refuses_overwrite(tmp_path):
     """A second write to the same path exits."""
     p = str(tmp_path / "a.fits")
