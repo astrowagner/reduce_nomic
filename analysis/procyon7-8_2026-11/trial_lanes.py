@@ -7,7 +7,8 @@ streams the records of one annulus and, over stretches of finish time, prints pe
 finished, the median and mean seconds from dispatch to reduced (``reduce_s``) and from dispatch to scored
 (``wall_s``), and the median ``bin``.  It also prints the trials in flight at each stretch's middle
 (dispatched and not yet scored), how many of them were on each lane, and how many had been reduced and
-waited for the search to take them, which takes trials in the order they went out.
+waited for the search to take them, which takes trials in the order they went out.  A middle after the
+last score is left out, since the records do not say what was in flight then.
 
 A trial is dispatched at ``meta.t_dispatch``, reduced at ``t_dispatch + reduce_s`` and scored at
 ``t_dispatch + wall_s``.  Failed trials and records without these fields are skipped and counted.  The
@@ -327,11 +328,14 @@ def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False):
                        f"{_fmt(_med([t['reduce_s'] for t in g]), '10.1f')} {_fmt(_mean([t['reduce_s'] for t in g]), '6.1f')}"
                        f"   {_fmt(_med([t['wall_s'] for t in g]), '10.1f')} {_fmt(_mean([t['wall_s'] for t in g]), '6.1f')}"
                        f"   {_fmt(_med(bins), '7.0f')}")
-    out += ["", "in flight at each stretch's middle (dispatched, not yet scored)",
+    out += ["", "in flight at each stretch's middle (dispatched, not yet scored), up to the last score",
             "middle (local)   in flight  " + "  ".join(f"{lane_name(lane):>7}" for lane in lanes)
             + "  reduced, waiting"]
+    t_last = max(t["scored"] for t in trials)
     for a, b, _ in groups:
         mid = 0.5 * (a + b)
+        if mid > t_last:
+            continue                       # the records end before it: nothing known in flight
         n, by_lane, waiting = in_flight(trials, mid)
         out.append(f"{datetime.fromtimestamp(mid):%m-%d %H:%M}      {n:>9}  "
                    + "  ".join(f"{by_lane.get(lane, 0):>7}" for lane in lanes) + f"  {waiting:>16}")

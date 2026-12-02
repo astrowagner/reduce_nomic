@@ -139,3 +139,14 @@ def test_share_stretches_time_each_line_since_the_restart(tmp_path):
     assert "card_shares.jsonl stretches" in text
     row = text.splitlines()[-1].split()
     assert row[1:4] == ["3", "2", "100"] and row[-1] == "1"
+
+
+def test_report_leaves_out_a_middle_after_the_last_score(tmp_path):
+    recs = [_rec(0, 0, T0, 100.0, 110.0), _rec(1, -1, T0 + 10, 20.0, 120.0)]   # both scored within 2 min
+    with open(tmp_path / "results.jsonl", "w") as f:
+        for r in recs:
+            f.write(json.dumps(r) + "\n")
+    text = tl.report(str(tmp_path), 6, stretch_s=1800.0)
+    block = text.split("in flight at each stretch's middle")[1].split("each lane's latest")[0]
+    rows = [ln for ln in block.splitlines()[2:] if ln.strip()]
+    assert rows == []                      # the one stretch's middle comes after the last score
