@@ -13,19 +13,30 @@ A trial is dispatched at ``meta.t_dispatch``, reduced at ``t_dispatch + reduce_s
 ``t_dispatch + wall_s``.  Failed trials and records without these fields are skipped and counted.  The
 run may still be writing; lines that do not parse are skipped and counted.
 
+With ``--shares``, it also times each stretch of ``card_shares.jsonl``.  KLIP-TPE writes a line there only
+when a re-balance changes the share, and each line's counts cover only its last ``trials`` trials, so the
+time between two lines can span stretches that were not written.  Here a stretch's span is taken from
+``results.jsonl`` instead: from the score of the trial before the stretch to the score of its last trial,
+the trials counted in the order the search took them since the annulus last started (a re-calibration
+starts it again at index 0).  Over that span it prints the trials an hour, the card's and the CPU
+workers' busy fractions from the line's ``busy_s``, the CPU workers' load as KLIP-TPE measured it, whether
+their rate was carried, and the share before and after.  A last column gives the line's own time less
+the stretch's last score, a few seconds when the trials line up with the line's count.
+
 The file name leaves out "klip_tpe" on purpose: KLIP-TPE's liveness scan counts as one of a run's
 processes any process whose command line holds "klip_tpe" or "klip-tpe" together with the run's folder
 name.  Give the run folder as a relative path from its parent for the same reason.
 
 Usage
 -----
-python trial_lanes.py RUN_DIR --annulus A [--stretch S] [--last N] [--out FILE]
+python trial_lanes.py RUN_DIR --annulus A [--stretch S] [--last N] [--shares] [--out FILE]
 
 Returns
 -------
 stdout
     The report: a table with one row per stretch and lane, then the in-flight counts per stretch, then
-    the medians over the last N trials of each lane.
+    the medians over the last N trials of each lane, then, with ``--shares``, one row per line of
+    ``card_shares.jsonl`` for the annulus.
 FILE : file
     The same report, when ``--out`` is given (refused if FILE exists).
 """
@@ -202,7 +213,78 @@ def in_flight(trials, t):
     return len(live), by_lane, sum(1 for x in live if x["reduced"] <= t)
 
 
-def report(run_dir, annulus, stretch_s=1800.0, last=100):
+def since_start(trials):
+    """Return the trials since the annulus last started, the order the search took them.
+
+    Parameters
+    ----------
+    trials : list of dict
+        The trials (:func:`read_trials`), in file order, which is the order the search took them.
+
+    Returns
+    -------
+    trials : list of dict
+        Those from the last one with index 0 on, all of them when none has index 0.
+    """
+    starts = [k for k, t in enumerate(trials) if t["index"] == 0]
+    return trials[starts[-1]:] if starts else list(trials)
+
+
+def share_stretches(trials, entries, annulus):
+    """Time each stretch of the annulus' ``card_shares.jsonl`` lines by the trials' scores.
+
+    Parameters
+    ----------
+    trials : list of dict
+        The trials (:func:`read_trials`), in the order the search took them.
+    entries : list of dict
+        The lines of ``card_shares.jsonl``, in file order.
+    annulus : int
+        The annulus, counted from 1.
+
+    Returns
+    -------
+    rows : list of dict
+        One per line of the annulus whose stretch the trials cover: ``after`` (``after_trials``),
+        ``n`` (``trials``), ``end`` (Unix seconds of the stretch's last score), ``span_s``, ``per_h``
+        (trials an hour), ``card_busy`` (the cards' ``busy_s`` over their workers times the span),
+        ``cpu_busy`` (the CPU workers' ``busy_s`` over their number times the span), ``load``,
+        ``carried``, ``previous`` and ``share`` (the first card's percent), ``card_trials`` and
+        ``cpu_trials``, ``card_mean_s`` and ``cpu_mean_s`` (their mean ``reduce_s``, KLIP-TPE's
+        ``mean_s``), and ``lag_s``, the line's ``time`` less ``end``, None when the line has no time.
+    """
+    run = since_start(trials)
+    rows = []
+    for e in entries:
+        if e.get("annulus") != annulus or e.get("place") != "whole":
+            continue
+        a, n = e.get("after_trials"), e.get("trials")
+        if not a or not n or a > len(run) or a - n < 1:
+            continue
+        span = run[a - 1]["scored"] - run[a - n - 1]["scored"]
+        if not span > 0:
+            continue
+        cpu = e.get("cpu") or {}
+        cards = [c for c in (e.get("cards") or []) if c]
+        try:
+            lag = datetime.strptime(e["time"], "%Y-%m-%dT%H:%M:%S%z").timestamp() - run[a - 1]["scored"]
+        except (KeyError, TypeError, ValueError):
+            lag = None
+        card_w = sum(int(c.get("workers") or 0) for c in cards)
+        rows.append({"after": a, "n": n, "end": run[a - 1]["scored"], "span_s": span, "per_h": 3600.0 * n / span,
+                     "card_busy": (sum(float(c.get("busy_s") or 0.0) for c in cards) / (card_w * span)
+                                   if card_w else None),
+                     "cpu_busy": (float(cpu.get("busy_s") or 0.0) / (int(cpu["workers"]) * span)
+                                  if cpu.get("workers") else None),
+                     "load": cpu.get("load"), "carried": cpu.get("carried"),
+                     "previous": (e.get("previous") or [None])[0], "share": (e.get("shares") or [None])[0],
+                     "card_trials": sum(int(c.get("trials") or 0) for c in cards), "cpu_trials": cpu.get("trials"),
+                     "card_mean_s": cards[0].get("mean_s") if cards else None, "cpu_mean_s": cpu.get("mean_s"),
+                     "lag_s": lag})
+    return rows
+
+
+def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False):
     """Write the report of one annulus' lanes.
 
     Parameters
@@ -215,6 +297,8 @@ def report(run_dir, annulus, stretch_s=1800.0, last=100):
         The length of a stretch of finish time, in seconds.
     last : int, default 100
         The number of each lane's latest trials the closing medians are taken over.
+    shares : bool, default False
+        Whether to add the stretches of ``card_shares.jsonl`` (:func:`share_stretches`).
 
     Returns
     -------
@@ -257,6 +341,27 @@ def report(run_dir, annulus, stretch_s=1800.0, last=100):
         out.append(f"  {lane_name(lane):<8} {len(g):>4} trials: reduce median {_fmt(_med([t['reduce_s'] for t in g]), '.1f')} s, "
                    f"scored median {_fmt(_med([t['wall_s'] for t in g]), '.1f')} s, "
                    f"bin median {_fmt(_med([t['bin'] for t in g if t['bin'] is not None]), '.0f')}")
+    if shares:
+        path = os.path.join(run_dir, "card_shares.jsonl")
+        entries, bad = [], 0
+        with open(path) as f:
+            for line in f:
+                try:
+                    entries.append(json.loads(line))
+                except ValueError:
+                    bad += 1
+        rows = share_stretches(trials, entries, annulus)
+        out += ["", f"card_shares.jsonl stretches, timed by the trials' scores ({bad} unparsable lines)",
+                "end (local)  after   n  span s  trials/h  card busy  CPU busy  CPU load  carried  "
+                "share before -> after  card n  mean s  CPU n  mean s  lag s"]
+        for r in rows:
+            out.append(f"{datetime.fromtimestamp(r['end']):%H:%M:%S}  {r['after']:>6} {r['n']:>3} {r['span_s']:>7.0f}"
+                       f"  {r['per_h']:>8.0f}  {_fmt(None if r['card_busy'] is None else 100 * r['card_busy'], '8.0f')} %"
+                       f"  {_fmt(None if r['cpu_busy'] is None else 100 * r['cpu_busy'], '6.0f')} %"
+                       f"  {_fmt(None if r['load'] is None else 100 * r['load'], '6.0f')} %  {str(r['carried']):>7}"
+                       f"  {_fmt(r['previous'], '12.1f')} -> {_fmt(r['share'], '5.1f')}"
+                       f"  {r['card_trials']:>6} {_fmt(r['card_mean_s'], '7.1f')}  {_fmt(r['cpu_trials'], '5.0f')}"
+                       f" {_fmt(r['cpu_mean_s'], '7.1f')}  {_fmt(r['lag_s'], '5.0f')}")
     return "\n".join(out) + "\n"
 
 
@@ -282,12 +387,14 @@ def main(argv=None):
     ap.add_argument("--annulus", type=int, required=True, help="the annulus, counted from 1")
     ap.add_argument("--stretch", type=float, default=1800.0, help="seconds of finish time per stretch (1800)")
     ap.add_argument("--last", type=int, default=100, help="each lane's latest trials for the medians (100)")
+    ap.add_argument("--shares", action="store_true",
+                    help="also time each stretch of card_shares.jsonl by the trials' scores")
     ap.add_argument("--out", default=None, help="also write the report here (refused if it exists)")
     a = ap.parse_args(argv)
     if a.out and os.path.exists(a.out):
         print(f"{a.out} exists; not overwritten", file=sys.stderr)
         return 1
-    text = report(a.run_dir, a.annulus, a.stretch, a.last)
+    text = report(a.run_dir, a.annulus, a.stretch, a.last, a.shares)
     sys.stdout.write(text)
     if a.out:
         with open(a.out, "x") as f:

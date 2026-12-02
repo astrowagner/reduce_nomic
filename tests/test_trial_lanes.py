@@ -106,3 +106,36 @@ def test_report_and_main(run_dir, tmp_path, capsys):
     assert tl.main([run_dir, "--annulus", "6", "--out", str(out)]) == 0
     assert out.read_text() == capsys.readouterr().out
     assert tl.main([run_dir, "--annulus", "6", "--out", str(out)]) == 1
+
+
+def test_share_stretches_time_each_line_since_the_restart(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    mst = timezone(timedelta(hours=-7))
+    recs = [_rec(0, -1, T0, 5.0, 10.0), _rec(1, 0, T0, 15.0, 20.0),           # before a re-calibration
+            _rec(0, -1, T0 + 50, 40.0, 50.0), _rec(1, 0, T0 + 60, 80.0, 90.0),
+            _rec(2, 0, T0 + 70, 120.0, 130.0), _rec(3, -1, T0 + 80, 200.0, 220.0)]
+    with open(tmp_path / "results.jsonl", "w") as f:
+        for r in recs:
+            f.write(json.dumps(r) + "\n")
+    trials, _ = tl.read_trials(str(tmp_path / "results.jsonl"), 6)
+    assert [t["index"] for t in tl.since_start(trials)] == [0, 1, 2, 3]
+    when = datetime.fromtimestamp(T0 + 201, tz=mst).strftime("%Y-%m-%dT%H:%M:%S%z")
+    good = {"annulus": 6, "place": "whole", "after_trials": 3, "trials": 2, "previous": [50.0], "shares": [60.0],
+            "cpu": {"busy_s": 48.0, "workers": 48, "load": 0.5, "carried": True, "trials": 1, "mean_s": 20.0},
+            "cards": [{"busy_s": 50.0, "workers": 1, "trials": 1, "mean_s": 40.0}], "time": when}
+    entries = [dict(good, annulus=5), dict(good, after_trials=5), dict(good, after_trials=1, trials=1), good]
+    rows = tl.share_stretches(trials, entries, 6)
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["span_s"] == pytest.approx(100.0)            # scores at T0+200 less T0+100
+    assert r["per_h"] == pytest.approx(72.0)
+    assert r["card_busy"] == pytest.approx(0.5)
+    assert r["cpu_busy"] == pytest.approx(0.01)
+    assert r["lag_s"] == pytest.approx(1.0)
+    with open(tmp_path / "card_shares.jsonl", "w") as f:
+        for e in entries:
+            f.write(json.dumps(e) + "\n")
+    text = tl.report(str(tmp_path), 6, shares=True)
+    assert "card_shares.jsonl stretches" in text
+    row = text.splitlines()[-1].split()
+    assert row[1:4] == ["3", "2", "100"] and row[-1] == "1"
