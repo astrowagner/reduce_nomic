@@ -137,8 +137,48 @@ def test_share_stretches_time_each_line_since_the_restart(tmp_path):
             f.write(json.dumps(e) + "\n")
     text = tl.report(str(tmp_path), 6, shares=True)
     assert "card_shares.jsonl stretches" in text
-    row = text.splitlines()[-1].split()
+    block = text.split("card_shares.jsonl stretches")[1].split("re-balance inputs")[0]
+    row = [ln for ln in block.splitlines()[2:] if ln.strip()][-1].split()
     assert row[1:4] == ["3", "2", "100"] and row[-1] == "1"
+
+
+def test_share_inputs_list_each_lines_own_numbers(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    mst = timezone(timedelta(hours=-7))
+    when = datetime.fromtimestamp(T0 + 500, tz=mst).strftime("%Y-%m-%dT%H:%M:%S%z")
+    new = {"annulus": 6, "place": "whole", "after_trials": 4, "trials": 4, "previous": [31.2], "shares": [32.8],
+           "balanced": [34.56], "span_s": 1823.0, "time": when, "units": "cost",
+           "cpu": {"busy_s": 90.0, "workers": 48, "load": 0.9979, "carried": False, "measured": 175.9,
+                   "rate": 175.9, "cost": 3000.0, "trials": 3, "mean_s": 20.0},
+           "cards": [{"busy": 0.6141, "busy_s": 50.0, "workers": 1, "rate": 92.9, "stepped": False,
+                      "cost": 1000.0, "trials": 1, "mean_s": 40.0}]}
+    old = {"annulus": 6, "place": "whole", "after_trials": 8, "trials": 4, "previous": [32.8], "shares": [40.0],
+           "cpu": {"busy_s": 90.0, "workers": 48, "load": 0.5, "carried": True, "trials": 3},
+           "cards": [{"busy_s": 50.0, "workers": 1, "trials": 1}]}             # written before be41609
+    entries = [dict(new, annulus=5), dict(new, place="split"), new, old]
+    rows = tl.share_inputs(entries, 6)
+    assert [r["after"] for r in rows] == [4, 8]
+    r = rows[0]
+    assert r["time"] == pytest.approx(T0 + 500)
+    assert r["cost_per_trial"] == pytest.approx(1000.0)                    # (1000 + 3000) / (1 + 3)
+    assert (r["card_rate"], r["cpu_rate"], r["measured"]) == (92.9, 175.9, 175.9)
+    assert (r["busy"], r["balanced"], r["stepped"], r["carried"]) == (0.6141, 34.56, False, False)
+    o = rows[1]
+    assert (o["time"], o["stepped"], o["cost_per_trial"], o["balanced"], o["busy"]) == (None,) * 5
+    with open(tmp_path / "results.jsonl", "w") as f:
+        for rec in (_rec(0, -1, T0, 5.0, 10.0), _rec(1, 0, T0 + 5, 15.0, 20.0)):
+            f.write(json.dumps(rec) + "\n")
+    with open(tmp_path / "card_shares.jsonl", "w") as f:
+        for e in entries:
+            f.write(json.dumps(e) + "\n")
+    text = tl.report(str(tmp_path), 6, shares=True)
+    block = text.split("re-balance inputs")[1]
+    lines = [ln for ln in block.splitlines()[2:] if ln.strip()]
+    assert len(lines) == 2
+    assert lines[0].split()[1:] == ["4", "1823", "92.9", "175.9", "175.9", "False", "100", "%", "61", "%",
+                                    "34.6", "31.2", "->", "32.8", "False", "1000"]
+    old_row = lines[1].split()
+    assert old_row[0] == "-" and old_row[1] == "8" and old_row[6] == "True" and old_row[-2:] == ["-", "-"]
 
 
 def test_report_leaves_out_a_middle_after_the_last_score(tmp_path):

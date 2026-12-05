@@ -22,7 +22,11 @@ the trials counted in the order the search took them since the annulus last star
 starts it again at index 0).  Over that span it prints the trials an hour, the card's and the CPU
 workers' busy fractions from the line's ``busy_s``, the CPU workers' load as KLIP-TPE measured it, whether
 their rate was carried, and the share before and after.  A last column gives the line's own time less
-the stretch's last score, a few seconds when the trials line up with the line's count.
+the stretch's last score, a few seconds when the trials line up with the line's count.  A second table
+then lists each line's own numbers, the ones the re-balance used: the card's and the CPU workers' rates
+(the CPU workers' measured over the stretch, and the one used, which differs when it was carried), the
+card's busy fraction over the line's own span (the one the full-card step of klip-tpe be41609 reads), the
+balanced share, the share before and after, whether it was stepped, and the cost per trial.
 
 The file name leaves out "klip_tpe" on purpose: KLIP-TPE's liveness scan counts as one of a run's
 processes any process whose command line holds "klip_tpe" or "klip-tpe" together with the run's folder
@@ -36,8 +40,8 @@ Returns
 -------
 stdout
     The report: a table with one row per stretch and lane, then the in-flight counts per stretch, then
-    the medians over the last N trials of each lane, then, with ``--shares``, one row per line of
-    ``card_shares.jsonl`` for the annulus.
+    the medians over the last N trials of each lane, then, with ``--shares``, two tables with one row per
+    line of ``card_shares.jsonl`` for the annulus: its stretch timed by the scores, then its own numbers.
 FILE : file
     The same report, when ``--out`` is given (refused if FILE exists).
 """
@@ -285,6 +289,54 @@ def share_stretches(trials, entries, annulus):
     return rows
 
 
+def share_inputs(entries, annulus):
+    """List the numbers behind each of the annulus' ``card_shares.jsonl`` lines, as KLIP-TPE logged them.
+
+    Parameters
+    ----------
+    entries : list of dict
+        The lines of ``card_shares.jsonl``, in file order.
+    annulus : int
+        The annulus, counted from 1.
+
+    Returns
+    -------
+    rows : list of dict
+        One per whole-trial line of the annulus, in file order: ``time`` (Unix seconds of the line's
+        ``time``, None when it has none), ``after`` (``after_trials``), ``span_s`` (the line's own span),
+        ``card_rate`` (the first card's ``rate``), ``cpu_rate`` (the CPU workers' ``rate``, the one the
+        re-balance used), ``measured`` (their rate measured over this stretch), ``carried``, ``load``,
+        ``busy`` (the first card's ``busy``, its ``busy_s`` over the line's span, which the full-card step
+        reads), ``balanced``, ``previous`` and ``share`` (the first card's percents), ``stepped`` (whether
+        the first card's share was stepped down; None on lines written before klip-tpe be41609) and
+        ``cost_per_trial`` (all of the line's ``cost`` over all of its ``trials``, cards and CPU workers
+        together; None when a side lacks a cost or no trial is counted).
+    """
+    rows = []
+    for e in entries:
+        if e.get("annulus") != annulus or e.get("place") != "whole":
+            continue
+        cpu = e.get("cpu") or {}
+        cards = [c for c in (e.get("cards") or []) if c]
+        card = cards[0] if cards else {}
+        try:
+            when = datetime.strptime(e["time"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+        except (KeyError, TypeError, ValueError):
+            when = None
+        sides = cards + ([cpu] if cpu else [])
+        costs = [s.get("cost") for s in sides]
+        n = sum(int(s.get("trials") or 0) for s in sides)
+        per_trial = (sum(float(c) for c in costs) / n
+                     if sides and n and all(isinstance(c, (int, float)) for c in costs) else None)
+        rows.append({"time": when, "after": e.get("after_trials"), "span_s": e.get("span_s"),
+                     "card_rate": card.get("rate"), "cpu_rate": cpu.get("rate"), "measured": cpu.get("measured"),
+                     "carried": cpu.get("carried"), "load": cpu.get("load"), "busy": card.get("busy"),
+                     "balanced": (e.get("balanced") or [None])[0],
+                     "previous": (e.get("previous") or [None])[0], "share": (e.get("shares") or [None])[0],
+                     "stepped": card.get("stepped"), "cost_per_trial": per_trial})
+    return rows
+
+
 def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False):
     """Write the report of one annulus' lanes.
 
@@ -299,7 +351,8 @@ def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False):
     last : int, default 100
         The number of each lane's latest trials the closing medians are taken over.
     shares : bool, default False
-        Whether to add the stretches of ``card_shares.jsonl`` (:func:`share_stretches`).
+        Whether to add the stretches of ``card_shares.jsonl`` (:func:`share_stretches`) and each line's
+        own numbers (:func:`share_inputs`).
 
     Returns
     -------
@@ -366,6 +419,21 @@ def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False):
                        f"  {_fmt(r['previous'], '12.1f')} -> {_fmt(r['share'], '5.1f')}"
                        f"  {r['card_trials']:>6} {_fmt(r['card_mean_s'], '7.1f')}  {_fmt(r['cpu_trials'], '5.0f')}"
                        f" {_fmt(r['cpu_mean_s'], '7.1f')}  {_fmt(r['lag_s'], '5.0f')}")
+        out += ["", "re-balance inputs per card_shares.jsonl line, as KLIP-TPE logged them: rates in its cost "
+                "units a second, card busy its own (busy_s over the line's span s), as the full-card step reads it",
+                f"{'time (local)':<12}  {'after':>6}  {'span s':>6}  {'card rate':>9}  {'CPU rate':>8}  {'measured':>8}"
+                f"  {'carried':>7}  {'CPU load':>8}  {'card busy':>9}  {'balanced':>8}  {'share before -> after':>21}"
+                f"  {'stepped':>7}  {'cost/trial':>10}"]
+        for r in share_inputs(entries, annulus):
+            when = "-" if r["time"] is None else f"{datetime.fromtimestamp(r['time']):%H:%M:%S}"
+            out.append(f"{when:<12}  {_fmt(r['after'], '6.0f')}  {_fmt(r['span_s'], '6.0f')}"
+                       f"  {_fmt(r['card_rate'], '9.1f')}  {_fmt(r['cpu_rate'], '8.1f')}  {_fmt(r['measured'], '8.1f')}"
+                       f"  {'-' if r['carried'] is None else str(r['carried']):>7}"
+                       f"  {_fmt(None if r['load'] is None else 100 * r['load'], '6.0f')} %"
+                       f"  {_fmt(None if r['busy'] is None else 100 * r['busy'], '7.0f')} %"
+                       f"  {_fmt(r['balanced'], '8.1f')}  {_fmt(r['previous'], '12.1f')} -> {_fmt(r['share'], '5.1f')}"
+                       f"  {'-' if r['stepped'] is None else str(r['stepped']):>7}"
+                       f"  {_fmt(r['cost_per_trial'], '10.0f')}")
     return "\n".join(out) + "\n"
 
 
