@@ -28,13 +28,20 @@ then lists each line's own numbers, the ones the re-balance used: the card's and
 card's busy fraction over the line's own span (the one the full-card step of klip-tpe be41609 reads), the
 balanced share, the share before and after, whether it was stepped, and the cost per trial.
 
+With ``--costs``, it gives each lane's costs over each stretch of ``card_shares.jsonl`` from the line's own
+counts: the first card's seconds and the CPU workers' worker-seconds per trial, per job and per 1,000
+estimated cost units, with the CPU workers' load and the bins of each lane's trials in the records.  It
+then pools the stretches whose lane ran trials of one bin only, by lane, bin and (for the CPU workers)
+load at or above 80 %.  ``--since`` leaves out stretches that end before a local time.
+
 The file name leaves out "klip_tpe" on purpose: KLIP-TPE's liveness scan counts as one of a run's
 processes any process whose command line holds "klip_tpe" or "klip-tpe" together with the run's folder
 name.  Give the run folder as a relative path from its parent for the same reason.
 
 Usage
 -----
-python trial_lanes.py RUN_DIR --annulus A [--stretch S] [--last N] [--shares] [--out FILE]
+python trial_lanes.py RUN_DIR --annulus A [--stretch S] [--last N] [--shares] [--costs]
+[--since YYYY-MM-DDTHH:MM] [--out FILE]
 
 Returns
 -------
@@ -42,6 +49,7 @@ stdout
     The report: a table with one row per stretch and lane, then the in-flight counts per stretch, then
     the medians over the last N trials of each lane, then, with ``--shares``, two tables with one row per
     line of ``card_shares.jsonl`` for the annulus: its stretch timed by the scores, then its own numbers.
+    With ``--costs``, a table of each lane's costs per stretch and the pooled costs by lane and bin.
 FILE : file
     The same report, when ``--out`` is given (refused if FILE exists).
 """
@@ -69,7 +77,9 @@ def read_trials(path, annulus):
     trials : list of dict
         One per trial kept, in file order: ``index``, ``lane`` (-1 for the CPU workers, k for card k),
         ``t0`` (dispatch, Unix seconds), ``reduced`` and ``scored`` (Unix seconds), ``reduce_s``,
-        ``wall_s`` and ``bin`` (None when the configuration has none).
+        ``wall_s``, ``bin`` (the configuration's, None when it has none) and ``bins`` (the bins of the
+        partitions the trial selected, sorted, from ``config.per_partition``; the configuration's one
+        bin when it has no partitions; empty when neither gives one).
     skipped : dict of str to int
         Lines left out: ``unparsable``, ``failed`` and ``incomplete`` (no lane, dispatch time or times).
     """
@@ -92,10 +102,18 @@ def read_trials(path, annulus):
             if lane is None or t0 is None or red is None or wall is None:
                 skipped["incomplete"] += 1
                 continue
-            params = (rec.get("config") or {}).get("params") or {}
+            config = rec.get("config") or {}
+            params = config.get("params") or {}
+            parts = config.get("per_partition") or {}
+            chosen = config.get("selected") or list(parts)
+            bins = tuple(sorted(int(parts[p]["bin"]) for p in chosen
+                                if isinstance(parts.get(p), dict) and parts[p].get("bin") is not None))
+            if not bins and params.get("bin") is not None:
+                bins = (int(params["bin"]),)
             trials.append({"index": rec.get("index"), "lane": int(lane), "t0": float(t0),
                            "reduced": float(t0) + float(red), "scored": float(t0) + float(wall),
-                           "reduce_s": float(red), "wall_s": float(wall), "bin": params.get("bin")})
+                           "reduce_s": float(red), "wall_s": float(wall), "bin": params.get("bin"),
+                           "bins": bins})
     return trials, skipped
 
 
@@ -337,7 +355,140 @@ def share_inputs(entries, annulus):
     return rows
 
 
-def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False):
+def bin_label(bins):
+    """Name a trial's bins for the costs table.
+
+    Parameters
+    ----------
+    bins : tuple of int
+        The bins of the partitions the trial selected (:func:`read_trials`).
+
+    Returns
+    -------
+    label : str
+        ``"1"`` or ``"2"`` when every partition is at that bin, ``"x"`` otherwise (mixed, another bin
+        or none known).
+    """
+    return str(bins[0]) if bins and bins[0] in (1, 2) and all(b == bins[0] for b in bins) else "x"
+
+
+def stretch_costs(trials, entries, annulus, since=None):
+    """Give each lane's costs over each stretch of the annulus' ``card_shares.jsonl`` lines, with its bins.
+
+    A line's counts cover its last ``trials`` trials, which are the stretch's trials in the order the
+    search took them since the annulus last started (:func:`since_start`).  For the first card (lane 0)
+    and the CPU workers it gives the line's own trials, jobs, busy seconds and estimated cost, the
+    seconds per trial, per job and per 1,000 cost units derived from them, and the bins of the lane's
+    trials in the records.  On a card the busy seconds are the card's; on the CPU workers they are
+    worker-seconds, counted from each job's sending to its result.
+
+    Parameters
+    ----------
+    trials : list of dict
+        The trials (:func:`read_trials`), in the order the search took them.
+    entries : list of dict
+        The lines of ``card_shares.jsonl``, in file order.
+    annulus : int
+        The annulus, counted from 1.
+    since : float or None, default None
+        Unix seconds; stretches whose last score comes earlier are left out.  None keeps them all.
+
+    Returns
+    -------
+    rows : list of dict
+        One per whole-trial line of the annulus whose trials the records cover: ``after``, ``n``,
+        ``end`` (Unix seconds of the stretch's last score), ``load`` (the CPU workers' load), and for
+        each of ``"card"`` and ``"cpu"`` a dict with ``trials`` (the line's count), ``records`` (the
+        lane's trials among the stretch's records), ``jobs``, ``busy_s``, ``cost``, ``cost_busy_s``
+        (the busy seconds of the jobs with a cost), ``s_trial``, ``s_job``, ``s_kcost`` (busy seconds
+        per 1,000 cost units, over the jobs with a cost) and ``bins`` (a dict of :func:`bin_label` to
+        the number of the lane's trials with it).  A number the line lacks, or one that would divide
+        by zero, is None.
+    """
+    run = since_start(trials)
+    rows = []
+    for e in entries:
+        if e.get("annulus") != annulus or e.get("place") != "whole":
+            continue
+        a, n = e.get("after_trials"), e.get("trials")
+        if not a or not n or a > len(run) or a - n < 0:
+            continue
+        grp, end = run[a - n:a], run[a - 1]["scored"]
+        if since is not None and end < since:
+            continue
+        cpu = e.get("cpu") or {}
+        cards = [c for c in (e.get("cards") or []) if c]
+        row = {"after": a, "n": n, "end": end, "load": cpu.get("load")}
+        for name, side, mine in (("card", cards[0] if cards else {}, lambda lane: lane == 0),
+                                 ("cpu", cpu, lambda lane: lane < 0)):
+            g = [t for t in grp if mine(t["lane"])]
+            bins = {}
+            for t in g:
+                lab = bin_label(t.get("bins") or ())
+                bins[lab] = bins.get(lab, 0) + 1
+            k, jobs, busy = side.get("trials"), side.get("jobs"), side.get("busy_s")
+            cost, cost_busy = side.get("cost"), side.get("cost_busy_s")
+            row[name] = {"trials": k, "records": len(g), "jobs": jobs, "busy_s": busy, "cost": cost,
+                         "cost_busy_s": cost_busy,
+                         "s_trial": busy / k if busy is not None and k else None,
+                         "s_job": busy / jobs if busy is not None and jobs else None,
+                         "s_kcost": 1000.0 * cost_busy / cost if cost_busy is not None and cost else None,
+                         "bins": bins}
+        rows.append(row)
+    return rows
+
+
+def pooled_costs(rows, full_load=0.8):
+    """Pool the stretches whose lane ran trials of one bin only, by lane, bin and the CPU workers' load.
+
+    Parameters
+    ----------
+    rows : list of dict
+        The stretches (:func:`stretch_costs`).
+    full_load : float, default 0.8
+        The CPU workers' load from which a stretch counts as at full load, as KLIP-TPE's 80 % rule has it.
+
+    Returns
+    -------
+    pools : list of dict
+        One per lane (``"card"``, ``"cpu"``), bin (``"1"``, ``"2"``) and load (``"full"``, ``"light"``,
+        ``"any"`` for the card) that has stretches: ``lane``, ``bin``, ``load``, ``stretches``,
+        ``trials``, ``jobs``, ``s_trial``, ``s_job`` and ``s_kcost``, from the summed counts.  A
+        stretch counts when the lane's records match the line's trials, all of them carry that bin,
+        and every count it needs is there.
+    """
+    sums = {}
+    for r in rows:
+        for lane in ("card", "cpu"):
+            s = r[lane]
+            if not s["trials"] or s["records"] != s["trials"] or len(s["bins"]) != 1:
+                continue
+            lab = next(iter(s["bins"]))
+            if lab == "x" or None in (s["jobs"], s["busy_s"]):
+                continue
+            load = "any" if lane == "card" else (
+                "full" if r["load"] is not None and r["load"] >= full_load else "light")
+            p = sums.setdefault((lane, lab, load), {"stretches": 0, "trials": 0, "jobs": 0, "busy_s": 0.0,
+                                                     "cost": 0.0, "cost_busy_s": 0.0, "costed": True})
+            p["stretches"] += 1
+            p["trials"] += s["trials"]
+            p["jobs"] += s["jobs"]
+            p["busy_s"] += s["busy_s"]
+            if s["cost"] and s["cost_busy_s"] is not None:
+                p["cost"] += s["cost"]
+                p["cost_busy_s"] += s["cost_busy_s"]
+            else:
+                p["costed"] = False
+    pools = []
+    for (lane, lab, load), p in sorted(sums.items()):
+        pools.append({"lane": lane, "bin": lab, "load": load, "stretches": p["stretches"], "trials": p["trials"],
+                      "jobs": p["jobs"], "s_trial": p["busy_s"] / p["trials"],
+                      "s_job": p["busy_s"] / p["jobs"] if p["jobs"] else None,
+                      "s_kcost": 1000.0 * p["cost_busy_s"] / p["cost"] if p["costed"] and p["cost"] else None})
+    return pools
+
+
+def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False, costs=False, since=None):
     """Write the report of one annulus' lanes.
 
     Parameters
@@ -353,6 +504,11 @@ def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False):
     shares : bool, default False
         Whether to add the stretches of ``card_shares.jsonl`` (:func:`share_stretches`) and each line's
         own numbers (:func:`share_inputs`).
+    costs : bool, default False
+        Whether to add each lane's costs per stretch of ``card_shares.jsonl`` with its trials' bins
+        (:func:`stretch_costs`), then those pooled by lane, bin and load (:func:`pooled_costs`).
+    since : float or None, default None
+        Unix seconds; the costs leave out stretches whose last score comes earlier.  None keeps them all.
 
     Returns
     -------
@@ -398,15 +554,15 @@ def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False):
         out.append(f"  {lane_name(lane):<8} {len(g):>4} trials: reduce median {_fmt(_med([t['reduce_s'] for t in g]), '.1f')} s, "
                    f"scored median {_fmt(_med([t['wall_s'] for t in g]), '.1f')} s, "
                    f"bin median {_fmt(_med([t['bin'] for t in g if t['bin'] is not None]), '.0f')}")
-    if shares:
-        path = os.path.join(run_dir, "card_shares.jsonl")
-        entries, bad = [], 0
-        with open(path) as f:
+    entries, bad = [], 0
+    if shares or costs:
+        with open(os.path.join(run_dir, "card_shares.jsonl")) as f:
             for line in f:
                 try:
                     entries.append(json.loads(line))
                 except ValueError:
                     bad += 1
+    if shares:
         rows = share_stretches(trials, entries, annulus)
         out += ["", f"card_shares.jsonl stretches, timed by the trials' scores ({bad} unparsable lines)",
                 "end (local)  after   n  span s  trials/h  card busy  CPU busy  CPU load  carried  "
@@ -434,6 +590,45 @@ def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False):
                        f"  {_fmt(r['balanced'], '8.1f')}  {_fmt(r['previous'], '12.1f')} -> {_fmt(r['share'], '5.1f')}"
                        f"  {'-' if r['stepped'] is None else str(r['stepped']):>7}"
                        f"  {_fmt(r['cost_per_trial'], '10.0f')}")
+    if costs:
+        rows = stretch_costs(trials, entries, annulus, since)
+        start = "the annulus' start" if since is None else f"{datetime.fromtimestamp(since):%m-%d %H:%M}"
+        lane_head = (f"{'n':>3} {'rec':>3} {'jobs':>5} {'s/trial':>8} {'s/job':>6} {'s/kcost':>7} {'bins 1/2/x':>10}")
+        out += ["", f"lane costs per card_shares.jsonl stretch since {start} ({bad} unparsable lines): the line's own "
+                "counts; s = a card's own seconds, or the CPU workers' worker-seconds from each job's sending to its "
+                "result; kcost = 1,000 estimated cost units; rec = the lane's trials in the records; bins of those "
+                "trials (x = mixed or another)",
+                f"{'end (local)':<11}  {'after':>6}  {'CPU load':>8}  | card {lane_head}  | CPU {lane_head}"]
+
+        def lane_cols(s):
+            """Format one lane's columns of a costs row.
+
+            Parameters
+            ----------
+            s : dict
+                The lane's numbers (:func:`stretch_costs`).
+
+            Returns
+            -------
+            text : str
+                Its trials, records, jobs, seconds per trial, per job and per 1,000 cost units, and bins.
+            """
+            b = s["bins"]
+            return (f"{_fmt(s['trials'], '3.0f')} {s['records']:>3} {_fmt(s['jobs'], '5.0f')} {_fmt(s['s_trial'], '8.1f')}"
+                    f" {_fmt(s['s_job'], '6.1f')} {_fmt(s['s_kcost'], '7.2f')}"
+                    f" {str(b.get('1', 0)) + '/' + str(b.get('2', 0)) + '/' + str(b.get('x', 0)):>10}")
+
+        for r in rows:
+            out.append(f"{datetime.fromtimestamp(r['end']):%m-%d %H:%M}  {r['after']:>6}"
+                       f"  {_fmt(None if r['load'] is None else 100 * r['load'], '6.0f')} %"
+                       f"  |      {lane_cols(r['card'])}  |     {lane_cols(r['cpu'])}")
+        out += ["", "pooled over the stretches whose lane ran trials of one bin only, its records matching the "
+                "line's count (CPU load full at 80 % or more)",
+                "lane  bin  CPU load  stretches  trials   jobs   s/trial    s/job  s/kcost"]
+        for p in pooled_costs(rows):
+            out.append(f"{p['lane']:<4}  {p['bin']:>3}  {p['load']:>8}  {p['stretches']:>9}  {p['trials']:>6}"
+                       f"  {p['jobs']:>5}  {_fmt(p['s_trial'], '8.1f')}  {_fmt(p['s_job'], '7.2f')}"
+                       f"  {_fmt(p['s_kcost'], '7.2f')}")
     return "\n".join(out) + "\n"
 
 
@@ -461,12 +656,17 @@ def main(argv=None):
     ap.add_argument("--last", type=int, default=100, help="each lane's latest trials for the medians (100)")
     ap.add_argument("--shares", action="store_true",
                     help="also time each stretch of card_shares.jsonl by the trials' scores")
+    ap.add_argument("--costs", action="store_true",
+                    help="also give each lane's seconds per trial, job and 1,000 cost units per stretch, with bins")
+    ap.add_argument("--since", default=None,
+                    help="local time YYYY-MM-DDTHH:MM; the costs leave out stretches that end earlier")
     ap.add_argument("--out", default=None, help="also write the report here (refused if it exists)")
     a = ap.parse_args(argv)
     if a.out and os.path.exists(a.out):
         print(f"{a.out} exists; not overwritten", file=sys.stderr)
         return 1
-    text = report(a.run_dir, a.annulus, a.stretch, a.last, a.shares)
+    since = None if a.since is None else datetime.strptime(a.since, "%Y-%m-%dT%H:%M").timestamp()
+    text = report(a.run_dir, a.annulus, a.stretch, a.last, a.shares, a.costs, since)
     sys.stdout.write(text)
     if a.out:
         with open(a.out, "x") as f:

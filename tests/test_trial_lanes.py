@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+from datetime import datetime
 
 import pytest
 
@@ -14,7 +15,7 @@ SPEC.loader.exec_module(tl)
 T0 = 1796180000.0
 
 
-def _rec(index, lane, t0, reduce_s, wall_s, annulus=5, bin_=1, failed=False):
+def _rec(index, lane, t0, reduce_s, wall_s, annulus=5, bin_=1, failed=False, parts=None, selected=None):
     """Return one evaluation's record as KLIP-TPE writes it, with only the fields the script reads.
 
     Parameters
@@ -33,6 +34,10 @@ def _rec(index, lane, t0, reduce_s, wall_s, annulus=5, bin_=1, failed=False):
         The configuration's ``bin``.
     failed : bool, default False
         ``meta.failed``.
+    parts : dict of str to int, or None, default None
+        Each partition's bin, written as ``config.per_partition``; None writes none.
+    selected : list of str or None, default None
+        ``config.selected``, the partitions the trial uses; None writes none.
 
     Returns
     -------
@@ -42,7 +47,12 @@ def _rec(index, lane, t0, reduce_s, wall_s, annulus=5, bin_=1, failed=False):
     meta = {"failed": failed, "t_dispatch": t0}
     if lane is not None:
         meta["trial_card"] = lane
-    return {"annulus": annulus, "index": index, "config": {"params": {"bin": bin_}},
+    config = {"params": {"bin": bin_}}
+    if parts is not None:
+        config["per_partition"] = {p: {"bin": b} for p, b in parts.items()}
+    if selected is not None:
+        config["selected"] = list(selected)
+    return {"annulus": annulus, "index": index, "config": config,
             "meta": meta, "reduce_s": reduce_s, "wall_s": wall_s}
 
 
@@ -190,3 +200,90 @@ def test_report_leaves_out_a_middle_after_the_last_score(tmp_path):
     block = text.split("in flight at each stretch's middle")[1].split("each lane's latest")[0]
     rows = [ln for ln in block.splitlines()[2:] if ln.strip()]
     assert rows == []                      # the one stretch's middle comes after the last score
+
+
+def test_read_trials_keeps_the_selected_partitions_bins(tmp_path):
+    recs = [_rec(0, -1, T0, 5.0, 10.0, bin_=1, parts={"A": 2, "B": 1}, selected=["A"]),
+            _rec(1, -1, T0, 5.0, 10.0, bin_=1, parts={"A": 2, "B": 1}, selected=["A", "B"]),
+            _rec(2, -1, T0, 5.0, 10.0, bin_=3, parts={"A": 2, "B": 1}),               # no selection: all
+            _rec(3, -1, T0, 5.0, 10.0, bin_=4)]                                     # no partitions
+    with open(tmp_path / "results.jsonl", "w") as f:
+        for r in recs:
+            f.write(json.dumps(r) + "\n")
+    trials, _ = tl.read_trials(str(tmp_path / "results.jsonl"), 6)
+    assert [t["bins"] for t in trials] == [(2,), (1, 2), (1, 2), (4,)]
+    assert [tl.bin_label(b) for b in [(1, 1, 1), (2,), (1, 2), (), (4, 4)]] == ["1", "2", "x", "x", "x"]
+
+
+def _cost_side(trials, jobs, busy_s, cost, load=None):
+    """Return one side of a ``card_shares.jsonl`` line, with only the counts the costs read.
+
+    Parameters
+    ----------
+    trials, jobs : int
+        The side's trials and jobs.
+    busy_s, cost : float
+        Its busy seconds (all of them with a cost) and estimated cost.
+    load : float or None, default None
+        The CPU workers' load; None leaves it out, as on a card.
+
+    Returns
+    -------
+    side : dict
+        The side.
+    """
+    side = {"trials": trials, "jobs": jobs, "busy_s": busy_s, "cost": cost, "cost_busy_s": busy_s,
+            "cost_jobs": jobs, "workers": 1 if load is None else 48}
+    if load is not None:
+        side["load"] = load
+    return side
+
+
+def test_stretch_costs_and_pooled_costs(tmp_path):
+    lanes = [0, -1, -1, 0, -1, -1]
+    parts = [{"A": 1, "B": 1}, {"A": 1}, {"A": 2}, {"A": 1, "B": 1}, {"A": 2, "B": 2}, {"A": 2}]
+    recs = [_rec(i, lanes[i], T0 + 10 * i, 50.0, 100.0 + 10 * i, parts=parts[i]) for i in range(6)]
+    with open(tmp_path / "results.jsonl", "w") as f:
+        for r in recs:
+            f.write(json.dumps(r) + "\n")
+    trials, _ = tl.read_trials(str(tmp_path / "results.jsonl"), 6)
+    e1 = {"annulus": 6, "place": "whole", "after_trials": 3, "trials": 3,
+          "cards": [_cost_side(1, 10, 50.0, 5000.0)], "cpu": _cost_side(2, 20, 400.0, 4000.0, load=0.9)}
+    e2 = {"annulus": 6, "place": "whole", "after_trials": 6, "trials": 3,
+          "cards": [_cost_side(1, 12, 60.0, 6000.0)], "cpu": _cost_side(2, 24, 480.0, 4800.0, load=0.5)}
+    entries = [dict(e1, annulus=5), dict(e1, place="split"), e1, e2]
+    rows = tl.stretch_costs(trials, entries, 6)
+    assert [r["after"] for r in rows] == [3, 6]
+    r1, r2 = rows
+    assert r1["end"] == pytest.approx(T0 + 140.0)
+    assert (r1["card"]["records"], r1["card"]["s_trial"], r1["card"]["s_job"], r1["card"]["s_kcost"]) == (1, 50.0, 5.0, 10.0)
+    assert (r1["cpu"]["records"], r1["cpu"]["s_trial"], r1["cpu"]["s_job"], r1["cpu"]["s_kcost"]) == (2, 200.0, 20.0, 100.0)
+    assert r1["card"]["bins"] == {"1": 1} and r1["cpu"]["bins"] == {"1": 1, "2": 1}
+    assert r2["cpu"]["bins"] == {"2": 2} and r2["load"] == 0.5
+    assert [r["after"] for r in tl.stretch_costs(trials, entries, 6, since=T0 + 150.0)] == [6]
+    pools = tl.pooled_costs(rows)
+    assert [(p["lane"], p["bin"], p["load"]) for p in pools] == [("card", "1", "any"), ("cpu", "2", "light")]
+    card, cpu = pools
+    assert (card["stretches"], card["trials"], card["jobs"]) == (2, 2, 22)
+    assert (card["s_trial"], card["s_job"], card["s_kcost"]) == (55.0, 5.0, 10.0)
+    assert (cpu["stretches"], cpu["s_trial"], cpu["s_job"], cpu["s_kcost"]) == (1, 240.0, 20.0, 100.0)
+    bad = dict(e2, cards=[_cost_side(2, 12, 60.0, 6000.0)])           # the line counts 2 card trials, the records 1
+    assert [p["stretches"] for p in tl.pooled_costs(tl.stretch_costs(trials, [e1, bad], 6))
+            if p["lane"] == "card"] == [1]
+    with open(tmp_path / "card_shares.jsonl", "w") as f:
+        for e in entries:
+            f.write(json.dumps(e) + "\n")
+    text = tl.report(str(tmp_path), 6, costs=True)
+    block = text.split("lane costs per card_shares.jsonl stretch")[1].split("pooled over")[0]
+    lines = [ln for ln in block.splitlines()[2:] if ln.strip()]
+    assert len(lines) == 2
+    card_part, cpu_part = lines[0].split("|")[1].split(), lines[0].split("|")[2].split()
+    assert card_part == ["1", "1", "10", "50.0", "5.0", "10.00", "1/0/0"]
+    assert cpu_part == ["2", "2", "20", "200.0", "20.0", "100.00", "1/1/0"]
+    pooled = [ln.split() for ln in text.split("pooled over")[1].splitlines()[2:] if ln.strip()]
+    assert pooled == [["card", "1", "any", "2", "2", "22", "55.0", "5.00", "10.00"],
+                      ["cpu", "2", "light", "1", "2", "24", "240.0", "20.00", "100.00"]]
+    out = tmp_path / "costs.txt"
+    when = datetime.fromtimestamp(T0 + 150.0).strftime("%Y-%m-%dT%H:%M")
+    assert tl.main([str(tmp_path), "--annulus", "6", "--costs", "--since", when, "--out", str(out)]) == 0
+    assert "since " + datetime.fromtimestamp(T0 + 150.0).strftime("%m-%d %H:%M") in out.read_text()
