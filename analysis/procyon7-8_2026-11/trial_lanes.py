@@ -31,8 +31,9 @@ balanced share, the share before and after, whether it was stepped, and the cost
 With ``--costs``, it gives each lane's costs over each stretch of ``card_shares.jsonl`` from the line's own
 counts: the first card's seconds and the CPU workers' worker-seconds per trial, per job and per 1,000
 estimated cost units, with the CPU workers' load and the bins of each lane's trials in the records.  It
-then pools the stretches whose lane ran trials of one bin only, by lane, bin and (for the CPU workers)
-load at or above 80 %.  ``--since`` leaves out stretches that end before a local time.
+then counts each lane's trials by bins, and pools all the stretches, and those whose lane ran trials
+of one bin only, by lane, bin and (for the CPU workers) load at or above 80 %.  ``--since`` leaves
+out stretches that end before a local time.
 
 The file name leaves out "klip_tpe" on purpose: KLIP-TPE's liveness scan counts as one of a run's
 processes any process whose command line holds "klip_tpe" or "klip-tpe" together with the run's folder
@@ -439,7 +440,7 @@ def stretch_costs(trials, entries, annulus, since=None):
 
 
 def pooled_costs(rows, full_load=0.8):
-    """Pool the stretches whose lane ran trials of one bin only, by lane, bin and the CPU workers' load.
+    """Pool the stretches by lane, the CPU workers' load and bin: all of them, and those of one bin only.
 
     Parameters
     ----------
@@ -451,36 +452,37 @@ def pooled_costs(rows, full_load=0.8):
     Returns
     -------
     pools : list of dict
-        One per lane (``"card"``, ``"cpu"``), bin (``"1"``, ``"2"``) and load (``"full"``, ``"light"``,
-        ``"any"`` for the card) that has stretches: ``lane``, ``bin``, ``load``, ``stretches``,
-        ``trials``, ``jobs``, ``s_trial``, ``s_job`` and ``s_kcost``, from the summed counts.  A
-        stretch counts when the lane's records match the line's trials, all of them carry that bin,
-        and every count it needs is there.
+        One per lane (``"card"``, ``"cpu"``), bin (``"all"``, ``"1"``, ``"2"``) and load (``"full"``,
+        ``"light"``, ``"any"`` for the card) that has stretches: ``lane``, ``bin``, ``load``,
+        ``stretches``, ``trials``, ``jobs``, ``s_trial``, ``s_job`` and ``s_kcost``, from the summed
+        counts.  A stretch counts when the lane's records match the line's trials and every count it
+        needs is there; under bin ``"1"`` or ``"2"`` only when all of the lane's trials carry that bin.
     """
     sums = {}
     for r in rows:
         for lane in ("card", "cpu"):
             s = r[lane]
-            if not s["trials"] or s["records"] != s["trials"] or len(s["bins"]) != 1:
+            if not s["trials"] or s["records"] != s["trials"] or None in (s["jobs"], s["busy_s"]):
                 continue
-            lab = next(iter(s["bins"]))
-            if lab == "x" or None in (s["jobs"], s["busy_s"]):
-                continue
+            labs = ["all"]
+            if len(s["bins"]) == 1 and next(iter(s["bins"])) != "x":
+                labs.append(next(iter(s["bins"])))
             load = "any" if lane == "card" else (
                 "full" if r["load"] is not None and r["load"] >= full_load else "light")
-            p = sums.setdefault((lane, lab, load), {"stretches": 0, "trials": 0, "jobs": 0, "busy_s": 0.0,
-                                                     "cost": 0.0, "cost_busy_s": 0.0, "costed": True})
-            p["stretches"] += 1
-            p["trials"] += s["trials"]
-            p["jobs"] += s["jobs"]
-            p["busy_s"] += s["busy_s"]
-            if s["cost"] and s["cost_busy_s"] is not None:
-                p["cost"] += s["cost"]
-                p["cost_busy_s"] += s["cost_busy_s"]
-            else:
-                p["costed"] = False
+            for lab in labs:
+                p = sums.setdefault((lane, lab, load), {"stretches": 0, "trials": 0, "jobs": 0, "busy_s": 0.0,
+                                                         "cost": 0.0, "cost_busy_s": 0.0, "costed": True})
+                p["stretches"] += 1
+                p["trials"] += s["trials"]
+                p["jobs"] += s["jobs"]
+                p["busy_s"] += s["busy_s"]
+                if s["cost"] and s["cost_busy_s"] is not None:
+                    p["cost"] += s["cost"]
+                    p["cost_busy_s"] += s["cost_busy_s"]
+                else:
+                    p["costed"] = False
     pools = []
-    for (lane, lab, load), p in sorted(sums.items()):
+    for (lane, lab, load), p in sorted(sums.items(), key=lambda kv: (kv[0][0], kv[0][1] != "all", kv[0][1], kv[0][2])):
         pools.append({"lane": lane, "bin": lab, "load": load, "stretches": p["stretches"], "trials": p["trials"],
                       "jobs": p["jobs"], "s_trial": p["busy_s"] / p["trials"],
                       "s_job": p["busy_s"] / p["jobs"] if p["jobs"] else None,
@@ -622,8 +624,16 @@ def report(run_dir, annulus, stretch_s=1800.0, last=100, shares=False, costs=Fal
             out.append(f"{datetime.fromtimestamp(r['end']):%m-%d %H:%M}  {r['after']:>6}"
                        f"  {_fmt(None if r['load'] is None else 100 * r['load'], '6.0f')} %"
                        f"  |      {lane_cols(r['card'])}  |     {lane_cols(r['cpu'])}")
-        out += ["", "pooled over the stretches whose lane ran trials of one bin only, its records matching the "
-                "line's count (CPU load full at 80 % or more)",
+        tally = {lane: {} for lane in ("card", "cpu")}
+        for r in rows:
+            for lane in tally:
+                for lab, k in r[lane]["bins"].items():
+                    tally[lane][lab] = tally[lane].get(lab, 0) + k
+        out += ["", "trials by bins over these stretches: "
+                + "; ".join(f"{'card' if lane == 'card' else 'CPU'} " + ", ".join(
+                    f"{lab}: {tally[lane].get(lab, 0)}" for lab in ("1", "2", "x")) for lane in tally)]
+        out += ["", "pooled by lane, CPU load (full at 80 % or more) and bin: all the stretches, then those whose "
+                "lane ran trials of one bin only; a stretch counts when its records match the line's count",
                 "lane  bin  CPU load  stretches  trials   jobs   s/trial    s/job  s/kcost"]
         for p in pooled_costs(rows):
             out.append(f"{p['lane']:<4}  {p['bin']:>3}  {p['load']:>8}  {p['stretches']:>9}  {p['trials']:>6}"

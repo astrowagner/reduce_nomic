@@ -262,26 +262,33 @@ def test_stretch_costs_and_pooled_costs(tmp_path):
     assert r2["cpu"]["bins"] == {"2": 2} and r2["load"] == 0.5
     assert [r["after"] for r in tl.stretch_costs(trials, entries, 6, since=T0 + 150.0)] == [6]
     pools = tl.pooled_costs(rows)
-    assert [(p["lane"], p["bin"], p["load"]) for p in pools] == [("card", "1", "any"), ("cpu", "2", "light")]
-    card, cpu = pools
+    assert [(p["lane"], p["bin"], p["load"]) for p in pools] == [
+        ("card", "all", "any"), ("card", "1", "any"), ("cpu", "all", "full"), ("cpu", "all", "light"),
+        ("cpu", "2", "light")]
+    card, cpu = pools[1], pools[4]
+    assert (pools[2]["trials"], pools[2]["s_trial"], pools[2]["s_kcost"]) == (2, 200.0, 100.0)  # mixed bins: all only
     assert (card["stretches"], card["trials"], card["jobs"]) == (2, 2, 22)
     assert (card["s_trial"], card["s_job"], card["s_kcost"]) == (55.0, 5.0, 10.0)
     assert (cpu["stretches"], cpu["s_trial"], cpu["s_job"], cpu["s_kcost"]) == (1, 240.0, 20.0, 100.0)
     bad = dict(e2, cards=[_cost_side(2, 12, 60.0, 6000.0)])           # the line counts 2 card trials, the records 1
     assert [p["stretches"] for p in tl.pooled_costs(tl.stretch_costs(trials, [e1, bad], 6))
-            if p["lane"] == "card"] == [1]
+            if p["lane"] == "card"] == [1, 1]
     with open(tmp_path / "card_shares.jsonl", "w") as f:
         for e in entries:
             f.write(json.dumps(e) + "\n")
     text = tl.report(str(tmp_path), 6, costs=True)
-    block = text.split("lane costs per card_shares.jsonl stretch")[1].split("pooled over")[0]
+    block = text.split("lane costs per card_shares.jsonl stretch")[1].split("trials by bins")[0]
     lines = [ln for ln in block.splitlines()[2:] if ln.strip()]
     assert len(lines) == 2
     card_part, cpu_part = lines[0].split("|")[1].split(), lines[0].split("|")[2].split()
     assert card_part == ["1", "1", "10", "50.0", "5.0", "10.00", "1/0/0"]
     assert cpu_part == ["2", "2", "20", "200.0", "20.0", "100.00", "1/1/0"]
-    pooled = [ln.split() for ln in text.split("pooled over")[1].splitlines()[2:] if ln.strip()]
-    assert pooled == [["card", "1", "any", "2", "2", "22", "55.0", "5.00", "10.00"],
+    assert "trials by bins over these stretches: card 1: 2, 2: 0, x: 0; CPU 1: 1, 2: 3, x: 0" in text
+    pooled = [ln.split() for ln in text.split("pooled by lane")[1].splitlines()[2:] if ln.strip()]
+    assert pooled == [["card", "all", "any", "2", "2", "22", "55.0", "5.00", "10.00"],
+                      ["card", "1", "any", "2", "2", "22", "55.0", "5.00", "10.00"],
+                      ["cpu", "all", "full", "1", "2", "20", "200.0", "20.00", "100.00"],
+                      ["cpu", "all", "light", "1", "2", "24", "240.0", "20.00", "100.00"],
                       ["cpu", "2", "light", "1", "2", "24", "240.0", "20.00", "100.00"]]
     out = tmp_path / "costs.txt"
     when = datetime.fromtimestamp(T0 + 150.0).strftime("%Y-%m-%dT%H:%M")
