@@ -294,3 +294,46 @@ def test_stretch_costs_and_pooled_costs(tmp_path):
     when = datetime.fromtimestamp(T0 + 150.0).strftime("%Y-%m-%dT%H:%M")
     assert tl.main([str(tmp_path), "--annulus", "6", "--costs", "--since", when, "--out", str(out)]) == 0
     assert "since " + datetime.fromtimestamp(T0 + 150.0).strftime("%m-%d %H:%M") in out.read_text()
+
+
+def test_lane_lines_and_summary_for_a_card_on_the_side(tmp_path):
+    mst = __import__("datetime").timezone(__import__("datetime").timedelta(hours=-7))
+
+    def line(after, span, cpu, card, at, annulus=6):
+        """Return one card_lanes.jsonl line with a CPU lane and card 0."""
+        return {"annulus": annulus, "after_trials": after, "span_s": span,
+                "time": datetime.fromtimestamp(T0 + at, tz=mst).strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "lanes": [{"card": -1, "trials": cpu[0], "per_hour": cpu[1], "busy": cpu[2]},
+                          {"card": 0, "trials": card[0], "per_hour": card[1], "busy": card[2]}]}
+
+    entries = [line(25, 100.0, (25, 900.0, 0.5), (0, 0.0, 1.0), 100),
+               line(50, 300.0, (18, 216.0, 0.9), (7, 84.0, 0.8), 400),
+               line(75, 0.0, (25, 0.0, 0.0), (0, 0.0, 0.0), 410),          # no span: left out
+               line(25, 50.0, (20, 1440.0, 0.7), (5, 360.0, 0.6), 500, annulus=5)]
+    rows = tl.lane_lines(entries, 6)
+    assert [r["after"] for r in rows] == [25, 50]
+    assert rows[1]["lanes"][0] == {"trials": 7, "per_hour": 84.0, "busy": 0.8}
+    assert [r["after"] for r in tl.lane_lines(entries, 6, since=T0 + 200)] == [50]
+    s = tl.lane_summary(rows)
+    assert (s["span_s"], s["trials"]) == (400.0, 50)
+    assert s["per_hour"] == pytest.approx(450.0)
+    assert s["lanes"][-1]["trials"] == 43 and s["lanes"][0]["trials"] == 7
+    assert s["lanes"][0]["share"] == pytest.approx(0.14)
+    assert s["lanes"][-1]["busy"] == pytest.approx((0.5 * 100 + 0.9 * 300) / 400)
+    assert s["lanes"][0]["busy"] == pytest.approx((1.0 * 100 + 0.8 * 300) / 400)
+    assert tl.lane_summary([]) == {"span_s": 0, "trials": 0, "per_hour": None, "lanes": {}}
+    with open(tmp_path / "results.jsonl", "w") as f:
+        for rec in (_rec(0, -1, T0, 5.0, 10.0), _rec(1, 0, T0 + 5, 15.0, 20.0)):
+            f.write(json.dumps(rec) + "\n")
+    with open(tmp_path / "card_lanes.jsonl", "w") as f:
+        for e in entries:
+            f.write(json.dumps(e) + "\n")
+    text = tl.report(str(tmp_path), 6, card_lanes=True)
+    block = text.split("card_lanes.jsonl lines since")[1]
+    rows_txt = [ln for ln in block.split("summed over")[0].splitlines()[2:] if ln.strip()]
+    assert len(rows_txt) == 2
+    assert rows_txt[1].split("|")[1].split() == ["18", "216", "90", "%"]
+    assert rows_txt[1].split("|")[2].split() == ["7", "84", "80", "%"]
+    assert "summed over these 2 lines (0.11 h): 50 trials, 450 an hour" in text
+    assert "CPU         43 trials  (86.0 % of them), 387 an hour, busy 80 % weighted by the spans" in text
+    assert "card 0       7 trials  (14.0 % of them), 63 an hour, busy 85 % weighted by the spans" in text
