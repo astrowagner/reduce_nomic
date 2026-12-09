@@ -49,7 +49,8 @@ test -f "${MAP:?}" || { echo "missing ${MAP}" >&2; exit 2; }
 
 idl_name_of() {
     # The idl_name of night folder $1 in folder_name_map.csv (columns old_name,new_name,kind,ut_date,idl_name).
-    awk -F, -v f="$1" 'NR > 1 && $2 == f && $3 == "night" { print $5; found = 1 } END { exit !found }' "${MAP:?}"
+    # The map has Windows line ends, so each line's carriage return is removed first.
+    awk -F, -v f="$1" '{ sub(/\r$/, "") } NR > 1 && $2 == f && $3 == "night" { print $5; found = 1 } END { exit !found }' "${MAP:?}"
 }
 
 items=("$@")
