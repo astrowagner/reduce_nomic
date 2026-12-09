@@ -26,9 +26,18 @@ Without an X display or Tk, the same view is written to a PNG file instead, at m
 The view (``LiveView``) runs in its own process, which ``Display``, the object the driver
 uses, starts and feeds: the window answers the desktop at all times, and a display that fails
 or loses its X connection cannot stop the reduction.
+
+The view is also kept as a GIF beside the PNG (``<night>_<side>_display.gif``), with the frame
+size, rate and frame cap of KLIP-TPE's ``opt_steps.gif``. A frame is taken at a redraw, at most
+every ``GIF_EVERY`` seconds, from the image just drawn, so it costs the display process a copy
+and a resize and the reduction nothing. Past ``GIF_MAX_FRAMES`` every other frame is dropped
+and the spacing doubles, so a long run keeps an even record in bounded memory. The GIF is
+written when the final view is, which the driver waits for. ``REDUCE_NOMIC_DISPLAY_GIF=0`` in the
+environment turns it off (``GIF_ON``).
 """
 from __future__ import annotations
 
+import io
 import multiprocessing
 import multiprocessing.queues
 import os
@@ -46,6 +55,20 @@ DPI = 100
 TITLE_PX, BORDER_PX, TOPBAR_PX = 48, 8, 32
 #: minimum time between two PNG writes when no window can open, in seconds
 PNG_INTERVAL = 10.0
+#: whether each view is also kept as a GIF beside its PNG (``gif_path``): on unless the
+#: environment variable ``REDUCE_NOMIC_DISPLAY_GIF`` is ``0``, read at import, so that the display
+#: process, which imports this module afresh, follows the driver's environment
+GIF_ON = os.environ.get("REDUCE_NOMIC_DISPLAY_GIF", "1").strip() != "0"
+#: width of the GIF's frames, in pixels (KLIP-TPE's ``opt_steps.gif``)
+GIF_WIDTH = 900
+#: frames a second in the GIF (KLIP-TPE's movie rate)
+GIF_FPS = 5.0
+#: most frames kept (KLIP-TPE's movie cap); reaching it drops every other frame
+GIF_MAX_FRAMES = 400
+#: seconds between two GIF frames at the start of a view; doubled each time the frames are thinned
+GIF_EVERY = 2.0
+#: frame times for which the final view is held at the GIF's end
+GIF_HOLD_LAST = 6
 #: chop-identification frames shown in the chop-decision panel
 RECENT_FRAMES = 600
 #: most frames drawn in the star-position scatter (every k-th frame beyond this)
@@ -282,6 +305,48 @@ def _stretch(img: np.ndarray, lo: float = 1.0, hi: float = 99.5) -> Tuple[float,
     return float(a), float(b if b > a else a + 1.0)
 
 
+def gif_path(png: str) -> str:
+    """Return the GIF file kept beside a view's PNG file.
+
+    Parameters
+    ----------
+    png : str
+        The view's PNG file, such as ``<out>/<night>_<side>_display.png``.
+
+    Returns
+    -------
+    gif : str
+        The same path with ``.gif`` in place of its extension.
+    """
+    return os.path.splitext(png)[0] + ".gif"
+
+
+def _gif_frame(rgba: np.ndarray) -> bytes:
+    """Turn a drawn view into one GIF frame, kept compressed until the GIF is written.
+
+    Parameters
+    ----------
+    rgba : ndarray, shape (ny, nx, 4)
+        The canvas' pixels, uint8, as ``FigureCanvasAgg.buffer_rgba`` gives them; ny and nx are
+        the canvas' height and width in device pixels.
+
+    Returns
+    -------
+    frame : bytes
+        A PNG of the view ``GIF_WIDTH`` pixels wide, its height in proportion, in a palette of
+        at most 256 colors made for this frame (the GIF's own limit).
+    """
+    from PIL import Image
+    a = np.asarray(rgba)[..., :3]
+    ny, nx = a.shape[:2]
+    im = Image.fromarray(np.ascontiguousarray(a)).resize((GIF_WIDTH, max(1, int(round(ny * GIF_WIDTH / nx)))),
+                                                          Image.LANCZOS)
+    im = im.convert("P", palette=Image.Palette.ADAPTIVE, colors=256)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
 class LiveView:
     """The live view itself: one figure with the panels, in a window or written to a PNG file.
 
@@ -293,12 +358,12 @@ class LiveView:
         Title, e.g. ``Procyon_13 left``.
     png : str
         File the view is written to at ``close``, and when no window can open also at most
-        every ``PNG_INTERVAL`` seconds.
+        every ``PNG_INTERVAL`` seconds. The GIF goes beside it (``gif_path``).
     min_interval : float, default 1.0
         Minimum time between two window redraws, in seconds.
     log : callable, optional
         Called with one line of text for the run's log (the window closed, no window could
-        open, a PNG not written); default ``print``.
+        open, a PNG or GIF not written, the GIF written); default ``print``.
     backend : str, optional
         ``TkAgg`` or ``Agg``; default from ``_backend``. When the window cannot open (no X
         server behind ``DISPLAY``), the view falls back to ``Agg``.
@@ -311,12 +376,17 @@ class LiveView:
         Line for the log: the window and its size, or the PNG file.
     closed : bool
         True once the user closed the window; the view is still written to the PNG at ``close``.
+    gif : str
+        The GIF file, ``gif_path(png)``; written at ``close`` when ``GIF_ON``.
 
     Notes
     -----
     Data passed to the ``show_*`` and ``add_states`` methods is kept, and the panels are drawn
     from it only at a redraw, so that frequent updates cost little. ``reset`` starts the panels
-    afresh in the same window, for the next aperture.
+    afresh in the same window, for the next aperture, and starts its GIF afresh too.
+
+    A GIF frame is taken at a redraw at most every ``GIF_EVERY`` seconds, from the canvas just
+    drawn (``_gif_frame``). Once the window is closed no frame is taken until the final one.
     """
 
     def __init__(self, title: str, png: str, min_interval: float = 1.0,
@@ -348,6 +418,7 @@ class LiveView:
         self.interval = float(min_interval) if self.backend != "Agg" else max(float(min_interval), PNG_INTERVAL)
         self._draw = {"raw": self._draw_raw, "states": self._draw_states, "seg": self._draw_seg,
                       "sub": self._draw_sub, "chunk": self._draw_chunk, "prog": self._draw_prog}
+        self._gif_start(png)
         self._build()
         self.refresh(force=True)
 
@@ -364,13 +435,120 @@ class LiveView:
         Returns
         -------
         None
-            The window keeps its size and place; its title and panels are new.
+            The window keeps its size and place; its title, panels and GIF frames are new.
         """
         self.title, self.png = title, png
         if self._window_open():
             self.fig.canvas.manager.set_window_title(f"reduce-nomic live -- {title}")
+        self._gif_start(png)
         self._build()
         self.refresh(force=True)
+
+    # -- the GIF ---------------------------------------------------------------------------
+    def _gif_start(self, png: str) -> None:
+        """Start the GIF of a view afresh.
+
+        Parameters
+        ----------
+        png : str
+            The view's PNG file; the GIF goes beside it (``gif_path``).
+
+        Returns
+        -------
+        None
+            ``gif`` is set and the kept frames, their spacing (``GIF_EVERY``), the time of the
+            last frame, the time spent taking frames and the failure flag are reset.
+        """
+        self.gif = gif_path(png)
+        self._gif_frames = []
+        self._gif_every = float(GIF_EVERY)
+        self._gif_last = -np.inf
+        self._gif_cost = 0.0
+        self._gif_failed = False
+
+    def _gif_due(self, now: float) -> bool:
+        """Return whether a redraw at this time should give a GIF frame.
+
+        Parameters
+        ----------
+        now : float
+            The redraw's time, ``time.time()``, in seconds.
+
+        Returns
+        -------
+        due : bool
+            True when ``GIF_ON``, no frame has failed, and at least the current spacing has
+            passed since the last frame.
+        """
+        return GIF_ON and not self._gif_failed and now - self._gif_last >= self._gif_every
+
+    def _gif_take(self, now: float, rgba=None) -> None:
+        """Keep one GIF frame, thinning the frames when they reach ``GIF_MAX_FRAMES``.
+
+        Parameters
+        ----------
+        now : float
+            The frame's time, ``time.time()``, in seconds.
+        rgba : ndarray, shape (ny, nx, 4), optional
+            The canvas just drawn (``_gif_frame``). None draws the view afresh into a PNG at
+            the GIF's width instead, which also works on a closed window (for the final frame).
+
+        Returns
+        -------
+        None
+            The frame is appended to the kept frames. At ``GIF_MAX_FRAMES`` every other frame
+            is dropped and the spacing doubles. A failure is logged once, and no frame is taken
+            for this view after it; the reduction goes on.
+        """
+        t0 = time.time()
+        try:
+            if rgba is None:
+                buf = io.BytesIO()
+                self.fig.savefig(buf, format="png", dpi=GIF_WIDTH / float(self.fig.get_size_inches()[0]))
+                from PIL import Image
+                buf.seek(0)
+                rgba = np.asarray(Image.open(buf).convert("RGBA"))
+            self._gif_frames.append(_gif_frame(rgba))
+        except Exception as exc:          # a display problem must not stop the reduction
+            self._gif_failed = True
+            self._log(f"display: no more GIF frames for {self.gif} ({type(exc).__name__}: {exc})")
+            return
+        self._gif_last = now
+        self._gif_cost += time.time() - t0
+        if len(self._gif_frames) >= GIF_MAX_FRAMES:
+            self._gif_frames = self._gif_frames[::2]
+            self._gif_every *= 2.0
+
+    def _gif_write(self) -> None:
+        """Write the kept frames to the GIF, the final view held for ``GIF_HOLD_LAST`` frame times.
+
+        Returns
+        -------
+        None
+            ``gif`` is written through a ``.part`` file renamed at the end, so a GIF under its
+            name is always whole; it loops, at ``GIF_FPS`` frames a second. The log gets the
+            frame count, the size, the time spent taking frames and the time to write. A failure
+            is logged and leaves any ``.part`` file in place; the reduction goes on.
+        """
+        if not GIF_ON or not self._gif_frames:
+            return
+        from PIL import Image
+        t0 = time.time()
+        part = self.gif + ".part"
+        n = len(self._gif_frames)
+        dur = int(round(1000.0 / GIF_FPS))
+        try:
+            frames = (Image.open(io.BytesIO(b)) for b in self._gif_frames)
+            first = next(frames)
+            first.save(part, format="GIF", save_all=True, append_images=frames,
+                       duration=[dur] * (n - 1) + [dur * GIF_HOLD_LAST], loop=0)
+            os.replace(part, self.gif)
+        except Exception as exc:          # a display problem must not stop the reduction
+            self._log(f"display: could not write {self.gif}: {type(exc).__name__}: {exc}")
+            return
+        mb = os.path.getsize(self.gif) / 1e6
+        self._log(f"display: GIF {self.gif}: {n} frames, {mb:.1f} MB; frames took {self._gif_cost:.1f} s "
+                  f"in all, the file {time.time() - t0:.1f} s")
 
     # -- layout and state ------------------------------------------------------------------
     def _build(self) -> None:
@@ -962,7 +1140,8 @@ class LiveView:
         Returns
         -------
         None
-            The window is updated, or (PNG-only backend) the PNG is written.
+            The window is updated, or (PNG-only backend) the PNG is written; a GIF frame is
+            kept when one is due (``_gif_due``).
         """
         now = time.time()
         if not force and now - self.last < self.interval:
@@ -971,15 +1150,28 @@ class LiveView:
         for key in [k for k in self._draw if k in self._dirty]:
             self._draw[key]()
         self._dirty.clear()
+        grab = self._gif_due(now)
         if self.backend == "Agg":
-            self._save()
+            self._save()                  # draws the canvas, so its pixels are this view
         elif self._window_open():
             try:
-                self.fig.canvas.draw_idle()
+                if grab:
+                    self.fig.canvas.draw()    # drawn now rather than when idle, for the GIF frame
+                else:
+                    self.fig.canvas.draw_idle()
                 self.fig.canvas.flush_events()
             except Exception as exc:      # e.g. the window was destroyed mid-draw
                 self.closed = True
                 self._log(f"display: window lost ({exc}); the run goes on")
+                grab = False
+        else:
+            grab = False                  # a closed window is not drawn, so it has no new frame
+        if grab:
+            try:
+                rgba = self.fig.canvas.buffer_rgba()
+            except Exception:             # nothing drawn yet: _gif_take draws the view afresh
+                rgba = None
+            self._gif_take(now, rgba)
 
     def pump(self) -> None:
         """Process the window's events, redrawing first if changes wait and the interval passed.
@@ -1003,17 +1195,23 @@ class LiveView:
                 self._log(f"display: window lost ({exc}); the run goes on")
 
     def close(self) -> None:
-        """Draw the final view and write it to the PNG file, leaving the window open.
+        """Draw the final view and write it to the PNG file and the GIF, leaving the window open.
 
         Returns
         -------
         None
-            The PNG is written in every case; the window stays until the run ends or the user
-            closes it.
+            The PNG is written in every case. With ``GIF_ON`` the GIF is written too
+            (``_gif_write``), ending on the final view: the redraw's frame when it took one,
+            else one drawn afresh, which is right on a closed window as well. The window stays
+            until the run ends or the user closes it.
         """
+        before = self._gif_last
         self.refresh(force=True)
         if self.backend != "Agg":
             self._save()
+        if GIF_ON and not self._gif_failed and self._gif_last == before:
+            self._gif_take(time.time())
+        self._gif_write()
 
 
 # -- the display process ---------------------------------------------------------------------
@@ -1052,7 +1250,7 @@ def _serve(q, ack, title: str, png: str, min_interval: float, backend: str) -> N
     ----------
     q : _Queue
         Messages from the driver, ``(method name, arguments)`` for ``LiveView``, or
-        ``("save", (png,))`` to draw the final view and write it, or ``("stop", ())``.
+        ``("save", (png,))`` to draw the final view and write it and the GIF, or ``("stop", ())``.
     ack : _Queue
         Messages to the driver: ``("ready", backend, note)`` once the view exists,
         ``("log", line)`` for the run's log, and ``("saved", png)`` after each save.
@@ -1140,7 +1338,8 @@ class Display:
     title : str
         Title, e.g. ``Procyon_13 left``.
     png : str
-        File the final view is written to at ``close`` (see ``LiveView``).
+        File the final view is written to at ``close`` (see ``LiveView``), with the GIF beside
+        it (``gif_path``).
     min_interval : float, default 1.0
         Minimum time between two window redraws, in seconds.
     log : callable, optional
@@ -1409,18 +1608,19 @@ class Display:
                 self._log(msg[1])
 
     def close(self, timeout: float = 120.0) -> None:
-        """Have the display process draw the final view and write the PNG, and wait for it.
+        """Have the display process draw the final view and write the PNG and the GIF, and wait for it.
 
         Parameters
         ----------
         timeout : float, default 120.0
-            Seconds to wait for the PNG at most.
+            Seconds to wait for the PNG and the GIF at most.
 
         Returns
         -------
         None
-            ``png`` is written by the display process; the window stays open until the run
-            ends. A display process that ended or did not answer is logged.
+            ``png`` and, with ``GIF_ON``, the GIF beside it (``gif_path``) are written by the
+            display process; the window stays open until the run ends. A display process that
+            ended or did not answer is logged.
         """
         self._send("save", self.png)
         if self.dead:

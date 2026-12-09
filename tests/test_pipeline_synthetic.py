@@ -98,7 +98,7 @@ def test_synthetic_night(tmp_path):
 
 
 def test_synthetic_night_display_and_refusal(tmp_path, monkeypatch):
-    """Check that the display writes its PNG and that a second run refuses to overwrite outputs."""
+    """Check that the display writes its PNG and GIF and that a second run refuses to overwrite outputs."""
     monkeypatch.delenv("DISPLAY", raising=False)
     root = str(tmp_path / "archive")
     make_night(root, n=120)
@@ -111,6 +111,9 @@ def test_synthetic_night_display_and_refusal(tmp_path, monkeypatch):
     reduce(st, "left", workers=2, out_dir=out)
     png = os.path.join(out, "Fake_1_left_display.png")
     assert os.path.getsize(png) > 10000
+    from PIL import Image
+    with Image.open(os.path.join(out, "Fake_1_left_display.gif")) as gif:
+        assert getattr(gif, "n_frames", 1) >= 2 and gif.size[0] == 900
     import pytest
     with pytest.raises(FileExistsError):
         reduce(st, "left", workers=2, out_dir=out)

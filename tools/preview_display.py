@@ -5,8 +5,9 @@ Usage
     python3 tools/preview_display.py OUT_DIR [--frames N] [--window]
 
 Writes a synthetic NOMIC night (the test suite's ``make_night``) under ``OUT_DIR/archive``,
-reduces its left aperture with ``display`` on, and prints the path of the display PNG,
-``OUT_DIR/out/Fake_1_left_display.png`` (1850 x 990 pixels). Without ``--window`` the X display
+reduces its left aperture with ``display`` on, and prints the paths of the display PNG,
+``OUT_DIR/out/Fake_1_left_display.png`` (1850 x 990 pixels), and of the run's GIF beside it,
+``OUT_DIR/out/Fake_1_left_display.gif`` (900 pixels wide). Without ``--window`` the X display
 is ignored, so the PNG-only view is drawn; with it, the live window opens when an X display and
 Tk are available. ``OUT_DIR`` must not exist yet.
 
@@ -38,7 +39,7 @@ def main(argv=None) -> int:
     -------
     status : int
         0 on success. Writes ``OUT_DIR/archive`` (synthetic raw frames and master bad-pixel
-        map), ``OUT_DIR/out`` (the reduction's products and the display PNG) and
+        map), ``OUT_DIR/out`` (the reduction's products, the display PNG and GIF) and
         ``OUT_DIR/out/work_left`` (memory-mapped intermediates).
     """
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -66,6 +67,7 @@ def main(argv=None) -> int:
     out = os.path.join(a.out_dir, "out")
     reduce(st, "left", workers=2, out_dir=out)
     print(os.path.join(out, "Fake_1_left_display.png"))
+    print(os.path.join(out, "Fake_1_left_display.gif"))
     return 0
 
 

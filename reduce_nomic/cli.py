@@ -14,9 +14,13 @@ with the value parsed as JSON when possible (``--set radius=400 --set
 sky_dirs='["../Alcor_20230407/skys1"]'``; an old folder name after ``../`` is renamed too). ``--display`` opens a live view of the stages (chop
 identification, chop subtraction, frame selection, progress) in a window of the KLIP-TPE live
 window's size, 1850 x 990 pixels, shrunk on a smaller screen; it is redrawn without taking the
-focus, and the final view is written to ``<out>/<night>_<side>_display.png``. With no X display
-the view goes to that PNG only. It is drawn by its own process, so closing the window or losing
-the X connection does not stop the run. It needs matplotlib, and Tk for the window.
+focus, and the final view is written to ``<out>/<night>_<side>_display.png``, with the run's view
+kept as an animated GIF beside it, ``<out>/<night>_<side>_display.gif`` (900 px wide, 5 frames a
+second, at most 400 frames, as KLIP-TPE's ``opt_steps.gif``; ``reduce_nomic.display``;
+``REDUCE_NOMIC_DISPLAY_GIF=0`` in the environment turns the GIF off). With no X
+display the view goes to that PNG only, and the GIF has a frame per PNG write. It is drawn by its
+own process, so closing the window or losing the X connection does not stop the run. It needs
+matplotlib (and Pillow, which matplotlib installs), and Tk for the window.
 ``--dry-run`` prints the settings and the selected frames and stops. Progress lines with
 estimated remaining time are printed for every stage.
 

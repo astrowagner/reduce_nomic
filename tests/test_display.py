@@ -62,23 +62,128 @@ def _feed(d):
                  {"corr": 0.5, "noise": 3.0, "peak": 0.5})
 
 
+def _gif_info(path):
+    """Read a GIF's frame count, size and frame durations.
+
+    Parameters
+    ----------
+    path : str or os.PathLike
+        The GIF file.
+
+    Returns
+    -------
+    info : dict
+        ``n`` (frames), ``size`` ((width, height) in pixels) and ``durations`` (ms, one per frame).
+    """
+    from PIL import Image
+    with Image.open(path) as im:
+        n = getattr(im, "n_frames", 1)
+        size = im.size
+        durations = []
+        for k in range(n):
+            im.seek(k)
+            durations.append(im.info.get("duration"))
+    return {"n": n, "size": size, "durations": durations}
+
+
 def test_png_view(tmp_path, monkeypatch):
-    """Check the PNG-only view: its size, and the frames and skips it keeps."""
+    """Check the PNG-only view: its size, the frames and skips it keeps, and its GIF."""
     monkeypatch.delenv("DISPLAY", raising=False)
     png = str(tmp_path / "view.png")
-    v = display.LiveView("Fake_1 left", png, log=lambda s: None)
+    lines = []
+    v = display.LiveView("Fake_1 left", png, log=lines.append)
     assert v.backend == "Agg" and "PNG" in v.note
     _feed(v)
     v.close()
     from PIL import Image
     assert Image.open(png).size == display.PANEL_PX
     assert v._skipped == 15 and sum(a.size for a in v._frames["num"]) == 1000
+    # the PNG-only view redraws at most every PNG_INTERVAL, so here the first view and the final one
+    info = _gif_info(tmp_path / "view.gif")
+    dur = int(round(1000 / display.GIF_FPS))
+    assert info["n"] == 2 and info["size"][0] == display.GIF_WIDTH, info
+    assert abs(info["size"][1] - display.GIF_WIDTH * display.PANEL_PX[1] / display.PANEL_PX[0]) <= 1, info
+    assert info["durations"] == [dur, dur * display.GIF_HOLD_LAST], info
+    assert len(lines) == 1 and lines[0].startswith("display: GIF ") and "2 frames" in lines[0], lines
+    assert not os.path.exists(tmp_path / "view.gif.part")
     import matplotlib.pyplot as plt
     plt.close("all")
 
 
+def test_gif_frames_thinned(tmp_path, monkeypatch):
+    """Check that the frames are thinned at the cap, the spacing doubled, and the GIF still whole."""
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(display, "GIF_MAX_FRAMES", 6)
+    monkeypatch.setattr(display, "GIF_EVERY", 1e-6)
+    v = display.LiveView("Fake_1 left", str(tmp_path / "view.png"), log=lambda s: None)
+    for k in range(20):
+        v.show_progress("left_round0 chop states", k + 1, 20, float(k), 1.0)
+        v.refresh(force=True)
+        assert len(v._gif_frames) < 6
+    assert v._gif_every > 1e-6
+    v.close()
+    info = _gif_info(tmp_path / "view.gif")
+    assert 3 <= info["n"] <= 6, info
+    # reset starts the next view's GIF afresh
+    v.reset("Fake_1 right", str(tmp_path / "right.png"))
+    assert v.gif == str(tmp_path / "right.gif") and len(v._gif_frames) == 1 and v._gif_every == 1e-6
+    import matplotlib.pyplot as plt
+    plt.close("all")
+
+
+def test_gif_failure_is_harmless(tmp_path, monkeypatch):
+    """Check that a frame that cannot be made stops the GIF, is logged once, and spares the PNG."""
+    monkeypatch.delenv("DISPLAY", raising=False)
+
+    def broken(rgba):
+        raise MemoryError("no room")
+    monkeypatch.setattr(display, "_gif_frame", broken)
+    lines = []
+    v = display.LiveView("Fake_1 left", str(tmp_path / "view.png"), log=lines.append)
+    _feed(v)
+    v.close()
+    assert v._gif_failed and not os.path.exists(tmp_path / "view.gif")
+    assert len(lines) == 1 and "no more GIF frames" in lines[0] and "MemoryError" in lines[0], lines
+    assert os.path.getsize(tmp_path / "view.png") > 10000
+    import matplotlib.pyplot as plt
+    plt.close("all")
+
+
+def test_gif_off(tmp_path, monkeypatch):
+    """Check that with GIF_ON False no frame is taken and no GIF is written."""
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(display, "GIF_ON", False)
+    v = display.LiveView("Fake_1 left", str(tmp_path / "view.png"), log=lambda s: None)
+    _feed(v)
+    v.close()
+    assert not v._gif_frames and not os.path.exists(tmp_path / "view.gif")
+    assert os.path.exists(tmp_path / "view.png")
+    import matplotlib.pyplot as plt
+    plt.close("all")
+
+
+def test_gif_off_reaches_display_process(tmp_path, monkeypatch):
+    """Check that REDUCE_NOMIC_DISPLAY_GIF=0 turns the GIF off in the display process, which imports afresh."""
+    monkeypatch.delenv("DISPLAY", raising=False)
+    old = display._SERVER["proc"]
+    if old is not None and old.is_alive():       # a display process of an earlier test keeps its own setting
+        old.kill()
+        old.join(10)
+    monkeypatch.setenv("REDUCE_NOMIC_DISPLAY_GIF", "0")
+    lines = []
+    d = display.Display("Fake_1 left", str(tmp_path / "left.png"), log=lines.append)
+    assert not d.dead, d.note
+    _feed(d)
+    d.close()
+    assert os.path.exists(tmp_path / "left.png") and not os.path.exists(tmp_path / "left.gif")
+    assert not any("GIF" in s for s in lines), lines
+    proc = display._SERVER["proc"]                # the next test's display process gets the default again
+    proc.kill()
+    proc.join(10)
+
+
 def test_display_process_png(tmp_path, monkeypatch):
-    """Check the display process: it draws what the driver sends, writes the PNG, and is reused."""
+    """Check the display process: it draws what the driver sends, writes the PNG and GIF, and is reused."""
     monkeypatch.delenv("DISPLAY", raising=False)
     lines = []
     d = display.Display("Fake_1 left", str(tmp_path / "left.png"), log=lines.append)
@@ -94,7 +199,11 @@ def test_display_process_png(tmp_path, monkeypatch):
     _feed(d2)
     d2.close()
     assert Image.open(tmp_path / "right.png").size == display.PANEL_PX
-    assert not lines, lines
+    # each aperture its own GIF, the second started afresh at the reset (the first view and the final one)
+    for name in ("left.gif", "right.gif"):
+        info = _gif_info(tmp_path / name)
+        assert info["n"] == 2 and info["size"][0] == display.GIF_WIDTH, (name, info)
+    assert len(lines) == 2 and all(s.startswith("display: GIF ") for s in lines), lines
 
 
 def test_display_process_death_is_harmless(tmp_path, monkeypatch):
