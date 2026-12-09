@@ -10,10 +10,13 @@
 #   Procyon_8 (Procyon_20220219/IDL/): contrast/ (Dec 2025, S/N 5), stopped after 6 of 20 position
 #     angles, tabulated for the record; contrast-old/ (Dec 2024, S/N 5), 18 of 20.
 #   Procyon_7-8 (Procyon_20220218-20220219/IDL/contrast/): the Jan 2025 save file (S/N 5, 20 position
-#     angles; every test failed at 0.40 and 0.50") and "Procyon_7-8_contrast_curve 2.pdf" (Oct 2024,
-#     no save file; drawn at test 240 of 240, so its black line is the mean of the first 19 position
-#     angles; its threshold is not recorded, but its last test reads S/N 4.84, inside the S/N-5
-#     acceptance window, and the code's threshold is 5).
+#     angles; every test failed at 0.40 and 0.50"; one value of exactly 1.000e-3 at 1.00", PA 198) and
+#     "Procyon_7-8_contrast_curve 2.pdf" (Oct 2024, no save file), tabulated for the record. It was
+#     drawn at test 240 of 240, so its black line is the mean of the first 19 position angles; its
+#     threshold is not recorded (its last test reads S/N 4.84, inside the S/N-5 acceptance window, and
+#     the code's threshold is 5). Eight of its gray points sit at exactly 1.0e-3 at 0.40-0.50", the
+#     plot's top edge, and at 0.40" its black line includes a value not drawn (4.4 % above the mean
+#     of the points drawn), so procyon_curves_figure_adi6B.sh leaves it out.
 # The *_temp_curve.pdf files come from another routine (contrastcurve_procyon_4.pro) and are left out,
 # as for Procyon 3 and 4.
 #
