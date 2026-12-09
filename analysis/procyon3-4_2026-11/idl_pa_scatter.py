@@ -8,9 +8,10 @@ For each curve and separation: the mean contrast over position angle, its sample
 deviation (ddof 1) and the number of position angles, taken from the values that the IDL tables of
 ``../procyon4_2026-11/idl_curves_compare.py`` average, so a band of mean ± standard deviation is
 centered on the plotted IDL curve. A save file (``*_contrast_output.sav`` of
-``contrastcurve_nomic.pro``) gives ``curves``, one row per position angle; only finite, positive
-contrasts count, as in the tables (NaN is a test not recovered within the trial cap, 0 a failed
-test). A PDF gives its gray curves (``../procyon4_2026-11/idl_curve_pdf.py``). A PDF drawn before
+``contrastcurve_nomic.pro``, read with ``../procyon4_2026-11/idl_sav.py``) gives ``curves``, one
+row per position angle measured (a run stopped early saved fewer rows than position angles); only
+finite, positive contrasts count, as in the tables (NaN is a test not recovered within the trial
+cap, 0 a failed test). A PDF gives its gray curves (``../procyon4_2026-11/idl_curve_pdf.py``). A PDF drawn before
 its last test finished holds unfinished position angles: with test k of N under way (the title's
 "Test k / N", N the number of position angles times the n_sep separations), the first
 (k - 1) // n_sep position angles are complete, since the tests run one position angle at a time,
@@ -42,7 +43,8 @@ OUT_CSV : file
     Columns ``separation_arcsec``; per curve ``<LABEL>_mean_all`` (the mean of every value counted,
     the IDL curve's value), ``<LABEL>_mean`` and ``<LABEL>_sd`` (mean and sample standard deviation
     of the values kept), ``<LABEL>_n`` (values kept), ``<LABEL>_n_clipped`` (values clipped) and
-    ``<LABEL>_n_pa`` (position angles in the file), contrasts at SNR_REF, empty where the curve has
+    ``<LABEL>_n_pa`` (position angles the run was set up for; gray curves for a PDF), contrasts at
+    SNR_REF, empty where the curve has
     no point and ``<LABEL>_sd`` empty where one value is kept; and ``clip_sigma`` (the threshold,
     empty without ``--clip``).
 """
@@ -54,12 +56,12 @@ import sys
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy.io import readsav
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "procyon4_2026-11"))
 from idl_curve_pdf import read_curves  # noqa: E402
+from idl_sav import read_contrast_sav  # noqa: E402
 from pa_clip import sigma_clip_mask  # noqa: E402
 
 #: largest relative difference allowed between a PDF's black line and the mean of its complete
@@ -101,8 +103,8 @@ def scatter_sav(path: str, clip: Optional[float] = None) -> Tuple[Dict[float, St
     Parameters
     ----------
     path : str
-        A ``*_contrast_output.sav`` holding ``curves`` (position angle by separation), ``pas`` and
-        ``separations`` (arcsec).
+        A ``*_contrast_output.sav`` holding ``curves`` (one row per position angle measured, one
+        column per separation), ``pas`` and ``separations`` (arcsec).
     clip : float or None, default None
         Clipping threshold in standard deviations; None keeps every value.
 
@@ -112,27 +114,27 @@ def scatter_sav(path: str, clip: Optional[float] = None) -> Tuple[Dict[float, St
         Separation (arcsec, 2 decimals) to the statistics of the finite, positive contrasts there
         (see `_stats`); separations with none are left out.
     n_pa : int
-        Number of position angles in the file.
+        Number of position angles the run was set up for (more than the rows saved if it stopped
+        early).
     note : str
-        One line on the source, for the printed report.
+        One line on the source, for the printed report: the position angles saved, of those set up.
     clipped : list of str
         One line per separation with a value clipped: the values and their position angles.
     """
-    s = readsav(path, python_dict=True)
-    c, sep, pa = np.asarray(s["curves"], float), np.asarray(s["separations"], float), np.asarray(s["pas"])
-    if c.shape != (pa.size, sep.size):
-        c = c.T
-    if c.shape != (pa.size, sep.size):
-        raise SystemExit(f"{path}: curves {c.shape} does not match {pa.size} position angles x {sep.size} separations")
+    c, pa, sep, _ = read_contrast_sav(path)
+    k = c.shape[0]
     out, lines = {}, []
     for j, r in enumerate(sep):
         ok = np.isfinite(c[:, j]) & (c[:, j] > 0)
         if ok.any():
             out[round(float(r), 2)], keep = _stats(c[ok, j], clip)
             if not keep.all():
-                gone = [f"{v:.3e} (position angle {float(p):g})" for v, p, kk in zip(c[ok, j], pa[ok], keep) if not kk]
+                gone = [f"{v:.3e} (position angle {float(p):g})" for v, p, kk in zip(c[ok, j], pa[:k][ok], keep)
+                        if not kk]
                 lines.append(f"{float(r):.2f}\": clipped {', '.join(gone)}")
-    return out, int(pa.size), f"save file, {pa.size} position angles", lines
+    note = (f"save file, {pa.size} position angles" if k == pa.size
+            else f"save file, the first {k} of {pa.size} position angles saved")
+    return out, int(pa.size), note, lines
 
 
 def scatter_pdf(path: str, clip: Optional[float] = None) -> Tuple[Dict[float, Stats], int, str, List[str]]:

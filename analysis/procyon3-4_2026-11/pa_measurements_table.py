@@ -81,12 +81,12 @@ from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy.io import readsav
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "procyon4_2026-11"))
 from idl_curve_pdf import read_curves  # noqa: E402
+from idl_sav import read_contrast_sav  # noqa: E402
 from pa_clip import sigma_clip_mask  # noqa: E402
 
 #: statuses of the final-grid positions whose contrasts make a run's curve (klip_tpe.contrast_grid)
@@ -113,20 +113,16 @@ def read_sav(path: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     Returns
     -------
     curves : ndarray, shape (n_pa, n_sep)
-        Converged contrast of each position angle and separation, where n_pa and n_sep are the
-        numbers of position angles and separations (NaN: not recovered; 0: failed).
+        Converged contrast of each position angle measured and separation, where n_pa is the
+        number of position angles measured (fewer than the run was set up for if it stopped early)
+        and n_sep the number of separations (NaN: not recovered; 0: failed).
     pas : ndarray, shape (n_pa,)
-        The position angles, in degrees, IDL's angle from +x toward +y.
+        The position angles measured, in degrees, IDL's angle from +x toward +y.
     seps : ndarray, shape (n_sep,)
         The separations, in arcsec.
     """
-    s = readsav(path, python_dict=True)
-    c, pa, sep = np.asarray(s["curves"], float), np.asarray(s["pas"], float), np.asarray(s["separations"], float)
-    if c.shape != (pa.size, sep.size):
-        c = c.T
-    if c.shape != (pa.size, sep.size):
-        raise SystemExit(f"{path}: curves {c.shape} does not match {pa.size} position angles x {sep.size} separations")
-    return c, pa, sep
+    c, pa, sep, _ = read_contrast_sav(path)
+    return c, pa[:c.shape[0]], sep
 
 
 def _f(x: Optional[float], fmt: str = ".4e") -> str:
