@@ -62,5 +62,19 @@ def test_unknown_style_and_no_run_are_refused(tmp_path):
     run = _run(tmp_path, "Procyon_20220218", "run_b", [(0.35, 6e-4)])
     with pytest.raises(SystemExit, match="unknown style"):
         pte.main([str(tmp_path / "f.png"), "--run", "New", "#eb6834", "dashed", run])
+    with pytest.raises(SystemExit, match="unknown marker"):
+        pte.main([str(tmp_path / "f.png"), "--run", "New", "#eb6834", "dotted:Q", run])
     with pytest.raises(SystemExit, match="at least one --run"):
         pte.main([str(tmp_path / "f.png")])
+
+
+def test_a_marker_sets_apart_a_second_run_of_a_data_set(tmp_path):
+    assert pte.parse_style("dotted") == ("dotted", "o") and pte.parse_style("dotted:D") == ("dotted", "D")
+    inner = _run(tmp_path, "Procyon_20211219-20211220", "run_a", [(0.35, 7e-4), (2.40, 4e-5)])
+    outer = _run(tmp_path, "Procyon_20211219-20211220", "run_c", [(4.60, 3.3e-5), (5.40, 3.0e-5)])
+    pte.main([str(tmp_path / "f.png"), "--run", "Joint", "#1a1a1a", "dotted", inner,
+              "--run", "Joint, outer", "#1a1a1a", "dotted:D", outer, "--csv", str(tmp_path / "f.csv")])
+    with open(tmp_path / "f.csv", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["curve"] for r in rows] == ["Joint", "Joint", "Joint, outer", "Joint, outer"]
+    assert rows[2]["source"] == "Procyon_20211219-20211220/klip_tpe/run_c/final_grid/curve.txt"

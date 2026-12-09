@@ -4,7 +4,9 @@
 Each run is drawn at its final-image grid's separations, the median over position angle in its
 ``final_grid/curve.txt``, in its color and in one of two styles, so that runs of two epochs can
 share the plot: ``solid`` (a solid line with filled circles, as ``plot_procyon_curves.py`` draws a
-run) or ``dotted`` (a dotted line with open circles). The axes, fonts and sizes are those of
+run) or ``dotted`` (a dotted line with open circles). Another marker can replace the circles, to
+set apart a run that covers other separations of the same data set with another setup. The axes,
+fonts and sizes are those of
 ``plot_procyon_curves.py``: a closed box with inward major and minor ticks on all four sides, the
 projected separation in au on the top axis, and a frameless two-column legend filled column by
 column in the order the runs are given.
@@ -18,8 +20,9 @@ Parameters
 OUT_PNG : str
     PNG to write.
 --run LABEL COLOR STYLE RUN_DIR : str, repeatable
-    A finished KLIP-TPE run: its legend label, its color (hex), its style (``solid`` or
-    ``dotted``) and its directory, holding ``final_grid/curve.txt``.
+    A finished KLIP-TPE run: its legend label, its color (hex), its style and its directory,
+    holding ``final_grid/curve.txt``. The style is ``solid`` or ``dotted``, optionally followed by
+    ``:`` and a matplotlib marker to draw in place of the circles (``dotted:D``, open diamonds).
 --title : str, default "Procyon at S/N 5: KLIP-TPE Final Images, Dec 2021 and Feb 2022"
     The plot's title.
 --distance-pc : float, default 3.51
@@ -56,6 +59,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
+from matplotlib.markers import MarkerStyle  # noqa: E402
 from matplotlib.ticker import MultipleLocator  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -65,6 +69,38 @@ from plot_procyon_curves import DPI, FIGSIZE, MARKER, RUN_LW, apply_box_style, r
 #: per style: the line style, the marker face color (None: the run's color) and the marker edge
 #: width (pt); the dotted style's dots are round caps of zero-length dashes, 2.2 line widths apart
 STYLES = {"solid": ("-", None, 1.0), "dotted": ((0, (0.1, 2.2)), "white", 1.2)}
+
+
+def parse_style(style: str) -> Tuple[str, str]:
+    """Split a run's style into its name and its marker.
+
+    Parameters
+    ----------
+    style : str
+        ``solid`` or ``dotted``, optionally followed by ``:`` and a matplotlib marker, e.g.
+        ``dotted:D``.
+
+    Returns
+    -------
+    name : str
+        The style's name, a key of `STYLES`.
+    marker : str
+        The marker, ``o`` (circles) when none is given.
+
+    Raises
+    ------
+    SystemExit
+        If the name is not a key of `STYLES` or the marker is not one matplotlib knows.
+    """
+    name, _, marker = style.partition(":")
+    if name not in STYLES:
+        raise SystemExit(f"unknown style {name!r} in {style!r}; use {' or '.join(STYLES)}")
+    marker = marker or "o"
+    try:
+        MarkerStyle(marker)
+    except ValueError:
+        raise SystemExit(f"unknown marker {marker!r} in {style!r}")
+    return name, marker
 
 
 def source_of(run_dir: str) -> str:
@@ -94,7 +130,8 @@ def plot(out_png: str, runs: Sequence[Tuple[str, str, str, str]], title: str, di
     out_png : str
         PNG to write.
     runs : sequence of (str, str, str, str)
-        Label, color, style (a key of `STYLES`) and directory of each run, in legend order.
+        Label, color, style (a key of `STYLES`, optionally with a marker; see `parse_style`) and
+        directory of each run, in legend order.
     title : str
         The plot's title.
     distance_pc : float
@@ -129,9 +166,10 @@ def plot(out_png: str, runs: Sequence[Tuple[str, str, str, str]], title: str, di
     fig, ax = plt.subplots(figsize=FIGSIZE, constrained_layout=True)
     rows: List[Tuple[str, float, float, str]] = []
     for label, color, style, src, sep, c in curves:
-        ls, face, mew = STYLES[style]
-        ax.plot(sep, c, linestyle=ls, marker="o", color=color, lw=RUN_LW, ms=MARKER, mfc=face or color, mec=color,
-                mew=mew, dash_capstyle="round", label=label, zorder=3 if style == "solid" else 2)
+        name, marker = parse_style(style)
+        ls, face, mew = STYLES[name]
+        ax.plot(sep, c, linestyle=ls, marker=marker, color=color, lw=RUN_LW, ms=MARKER, mfc=face or color, mec=color,
+                mew=mew, dash_capstyle="round", label=label, zorder=3 if name == "solid" else 2)
         rows += [(label, float(s), float(v), src) for s, v in zip(sep, c)]
     ax.set_yscale("log")
     ax.set_xlim(*xlim)
@@ -185,9 +223,8 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     if not a.run:
         raise SystemExit("give at least one --run")
-    bad = sorted({style for _, _, style, _ in a.run} - set(STYLES))
-    if bad:
-        raise SystemExit(f"unknown style(s) {', '.join(bad)}; use {' or '.join(STYLES)}")
+    for _, _, style, _ in a.run:
+        parse_style(style)
     rows = plot(a.out_png, a.run, a.title, a.distance_pc, tuple(a.xlim), a.ylim, a.pdf, a.csv)
     for label in dict.fromkeys(r[0] for r in rows):
         print(f"{label}: " + ", ".join(f'{s:.2f}" {v:.3g}' for lab, s, v, _ in rows if lab == label))
