@@ -299,6 +299,61 @@ def read_curves(path: str) -> Dict:
     return {"mean": conv(blacks[0][2]), "pa": grays, "info": info, "title": title}
 
 
+def gray_table(curves: Dict) -> Tuple[List[float], np.ndarray, int, str]:
+    """Put a PDF's gray curves on one grid of separations and count the position angles complete.
+
+    The plot draws no point for a test that was not recovered or that failed, so a gray curve can
+    lack separations at its ends. A PDF drawn before its last test finished holds unfinished
+    position angles: with test k of N under way (the title's "Test k / N", N the number of gray
+    curves times n_sep), the first (k - 1) // n_sep are complete, since the tests run one position
+    angle at a time.
+
+    Parameters
+    ----------
+    curves : dict
+        A PDF's curves, as ``read_curves`` returns them.
+
+    Returns
+    -------
+    seps : list of float
+        Every separation at which any gray curve has a point, in arcsec (2 decimals), ascending;
+        n_sep of them.
+    vals : ndarray, shape (n_pa, n_sep)
+        The gray curves' contrasts, one row per curve in drawing order (position-angle order),
+        where n_pa is the number of gray curves; NaN where a curve has no point.
+    n_done : int
+        Number of position angles complete when the PDF was drawn: (k - 1) // n_sep, at most n_pa;
+        n_pa without a test counter.
+    counter : str
+        ``"test k of N"``, or ``"no test counter"``.
+
+    Raises
+    ------
+    SystemExit
+        If there are no gray curves, a curve has two points at one separation, or the counter's N
+        is not n_pa times n_sep (a separation no curve reached, or a curve split in two).
+    """
+    gray = curves["pa"]
+    if not gray:
+        raise SystemExit("no gray curves")
+    seps = sorted({round(float(r), 2) for g in gray for r, _ in g})
+    col = {s: j for j, s in enumerate(seps)}
+    vals = np.full((len(gray), len(seps)), np.nan)
+    for i, g in enumerate(gray):
+        rs = [round(float(r), 2) for r, _ in g]
+        if len(set(rs)) != len(rs):
+            raise SystemExit(f"gray curve {i} has two points at one separation")
+        for r, (_, v) in zip(rs, g):
+            vals[i, col[r]] = float(v)
+    m = re.search(r"Test\s+(\d+)\s*/\s*(\d+)", curves.get("title") or "")
+    if not m:
+        return seps, vals, len(gray), "no test counter"
+    k, n_tests = int(m.group(1)), int(m.group(2))
+    if n_tests != len(gray) * len(seps):
+        raise SystemExit(f"counter {k}/{n_tests} does not match {len(gray)} gray curves x {len(seps)} separations")
+    return seps, vals, min(len(gray), (k - 1) // len(seps)), f"test {k} of {n_tests}"
+
+
 def main(argv=None) -> int:
     """Print each PDF's curves and optionally write them to a CSV.
 

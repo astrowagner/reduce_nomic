@@ -1,11 +1,13 @@
-"""Tests of the IDL contrast save-file reader (analysis/procyon4_2026-11/idl_sav.py) and of the
-four scripts that use it: idl_curves_compare.py, idl_curve_summary.py, idl_pa_scatter.py and
-pa_measurements_table.py.
+"""Tests of the IDL contrast readers (analysis/procyon4_2026-11/idl_sav.py for save files,
+idl_curve_pdf.gray_table for PDFs) and of the four scripts that use them: idl_curves_compare.py,
+idl_curve_summary.py, idl_pa_scatter.py and pa_measurements_table.py.
 
 A stand-in for ``scipy.io.readsav`` gives the arrays, so the layouts the IDL predecessor's
 ``contrastcurve_nomic.pro`` leaves (every position angle, the first k after an early stop, one
 position angle) are checked without the archive's files. In the fake arrays a contrast encodes its
 place, ``1e-4 * (1 + i) + 1e-6 * j`` for row i and separation j, so a transposed array would show.
+A stand-in for ``idl_curve_pdf.read_curves`` gives gray curves that lack points at their ends, as
+the plot leaves them where a test was not recovered or failed.
 """
 import csv
 import os
@@ -23,6 +25,7 @@ import idl_curves_compare  # noqa: E402
 import idl_pa_scatter  # noqa: E402
 import idl_sav  # noqa: E402
 import pa_measurements_table as pmt  # noqa: E402
+from idl_curve_pdf import gray_table  # noqa: E402
 
 #: numbers of position angles set up for and of separations in the fake files (as in Procyon_8's)
 N_PA, N_SEP = 20, 18
@@ -171,3 +174,64 @@ def test_measurement_table_lists_only_the_rows_saved(monkeypatch):
     _fake(monkeypatch, _grid(6))
     c, pas, seps = pmt.read_sav("x.sav")
     assert c.shape == (6, N_SEP) and np.array_equal(pas, PAS[:6]) and seps.size == N_SEP
+
+
+#: three position angles at four separations, as a PDF drawn at test 12 of 12 (the last position angle
+#: under way) draws them: no point where a test was not recovered or failed, so curve 1 lacks its ends
+RAGGED = [[(0.4, 1e-3), (0.5, 5e-4), (1.0, 2e-4), (2.0, 1e-4)],
+          [(0.5, 6e-4), (1.0, 3e-4)],
+          [(0.4, 3e-3), (0.5, 7e-4), (1.0, 4e-4), (2.0, 2e-4)]]
+#: its black line: the mean of the first two curves' points
+RAGGED_BLACK = [(0.4, 1e-3), (0.5, 5.5e-4), (1.0, 2.5e-4), (2.0, 1e-4)]
+
+
+def _pdf(gray, black, title):
+    """Return a stand-in for idl_curve_pdf.read_curves that gives fixed curves.
+
+    Parameters
+    ----------
+    gray : list of list of (float, float)
+        The gray curves in drawing order: (separation in arcsec, contrast).
+    black : list of (float, float)
+        The black line.
+    title : str
+        The plot title, with the test counter.
+
+    Returns
+    -------
+    read_curves : callable
+        Takes a path and returns ``{"pa": gray, "mean": black, "title": title, "info": {}}``.
+    """
+    return lambda path: {"pa": gray, "mean": black, "title": title, "info": {}}
+
+
+def test_gray_table_puts_ragged_curves_on_one_grid():
+    seps, vals, n_done, counter = gray_table(_pdf(RAGGED, RAGGED_BLACK, "Test 12 / 12 -- SNR = 4.8")(""))
+    assert seps == [0.4, 0.5, 1.0, 2.0] and n_done == 2 and counter == "test 12 of 12"
+    assert np.isnan(vals[1, 0]) and np.isnan(vals[1, 3]) and vals[1, 1] == 6e-4 and vals[2, 3] == 2e-4
+    assert gray_table(_pdf(RAGGED, RAGGED_BLACK, "")(""))[2:] == (3, "no test counter")
+    with pytest.raises(SystemExit, match="does not match"):
+        gray_table(_pdf(RAGGED, RAGGED_BLACK, "Test 12 / 15")(""))
+    with pytest.raises(SystemExit, match="two points at one separation"):
+        gray_table(_pdf([[(0.4, 1e-3), (0.4, 2e-3)]], [], "")(""))
+
+
+def test_scatter_compare_and_measurements_read_a_ragged_pdf(monkeypatch, tmp_path):
+    fake = _pdf(RAGGED, RAGGED_BLACK, "Test 12 / 12 -- SNR = 4.8")
+    monkeypatch.setattr(idl_pa_scatter, "read_curves", fake)
+    stats, n_pa, note, clipped = idl_pa_scatter.scatter_pdf("x.pdf")
+    assert n_pa == 3 and "the first 2 of 3 position angles complete" in note and clipped == []
+    assert stats[0.4][3] == 1 and stats[2.0][3] == 1 and stats[0.5] == pytest.approx((5.5e-4, 5.5e-4,
+                                                                                       np.std([5e-4, 6e-4], ddof=1), 2, 0))
+    monkeypatch.setattr(idl_curves_compare, "read_curves", fake)
+    curve, counts = idl_curves_compare.load("x.pdf")
+    assert curve == {s: v for s, v in RAGGED_BLACK}
+    assert counts == {0.4: (1, 3), 0.5: (2, 3), 1.0: (2, 3), 2.0: (1, 3)}
+    # a PDF whose curves cannot be counted keeps its black line, without counts
+    monkeypatch.setattr(idl_curves_compare, "read_curves", _pdf(RAGGED, RAGGED_BLACK, "Test 12 / 15"))
+    assert idl_curves_compare.load("x.pdf") == ({s: v for s, v in RAGGED_BLACK}, {})
+    monkeypatch.setattr(pmt, "read_curves", fake)
+    rows = pmt.idl_rows("P", "w", str(tmp_path / "w.pdf"), str(tmp_path))
+    st = {(r["separation_arcsec"], r["position_index"]): r["status"] for r in rows}
+    assert len(rows) == 12 and st[("0.40", "1")] == "no point drawn (not recovered or failed)"
+    assert st[("0.50", "1")] == "measured" and st[("0.40", "2")] == "unfinished"

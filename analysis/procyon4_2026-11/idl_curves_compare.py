@@ -2,18 +2,20 @@
 
 usage: python analysis/procyon4_2026-11/idl_curves_compare.py OUT_CSV SNR_REF LABEL:SNR:PATH [LABEL:SNR:PATH ...]
 
-Each curve is a PDF plotted by contrastcurve_nomic.pro (read with ``idl_curve_pdf.py``: the
-black line, the mean over position angles) or the ``*_contrast_output.sav`` it saves (the mean
-over position angles of ``curves``, read with ``idl_sav.py``: one row per position angle
-measured, so a run stopped early has fewer rows than position angles). In a save file only finite,
-positive contrasts count: NaN is a test not recovered within the trial cap and 0 a test that failed
-(Procyon_3's Dec 2025 curve has 0 at 19 of 20 position angles at 0.40 and 0.50"), and a separation
-with none is left out. Where a mean covers fewer than all the position angles the run was set up
-for, the printed table gives the count, since the position angles left out are the hardest or were
-never measured. A curve that targeted S/N ``SNR`` is scaled to
-``SNR_REF`` by ``SNR_REF / SNR``: the injection-recovery measurement is linear in the injected
-flux, so the contrast at a threshold scales with the threshold. The table gives every curve at
-every separation any of them measured, and the deepest value with its curve.
+Each curve is a PDF plotted by contrastcurve_nomic.pro or the ``*_contrast_output.sav`` it saves.
+A PDF gives its black line (read with ``idl_curve_pdf.py``): the mean over the position angles
+complete when it was drawn, which for a finished run is all but the last, since the plot is drawn
+during each test. A save file gives the mean over position angles of ``curves`` (read with
+``idl_sav.py``: one row per position angle measured, so a run stopped early has fewer rows than
+position angles). In a save file only finite, positive contrasts count: NaN is a test not recovered
+within the trial cap and 0 a test that failed (Procyon_3's Dec 2025 curve has 0 at 19 of 20
+position angles at 0.40 and 0.50"), and a separation with none is left out; a PDF draws no point
+for either. Where a mean covers fewer than all the position angles the run was set up for, the
+printed table gives the count, since the position angles left out are the hardest or were never
+measured. A curve that targeted S/N ``SNR`` is scaled to ``SNR_REF`` by ``SNR_REF / SNR``: the
+injection-recovery measurement is linear in the injected flux, so the contrast at a threshold
+scales with the threshold. The table gives every curve at every separation any of them measured,
+and the deepest value with its curve.
 
 Parameters
 ----------
@@ -28,8 +30,9 @@ LABEL:SNR:PATH : str
 Returns
 -------
 stdout : text
-    The table, with ``[n/N]`` after a save file's mean over n of the N position angles its run
-    was set up for, and per curve the number of separations where it is the deepest.
+    The table, with ``[n/N]`` after a mean over n of the N position angles its run was set up for
+    (for a PDF, n complete gray curves with a point there), and per curve the number of separations
+    where it is the deepest.
 OUT_CSV : file
     The table (values only).
 """
@@ -42,7 +45,7 @@ from typing import Dict, Tuple
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from idl_curve_pdf import read_curves  # noqa: E402
+from idl_curve_pdf import gray_table, read_curves  # noqa: E402
 from idl_sav import read_contrast_sav  # noqa: E402
 
 
@@ -60,9 +63,11 @@ def load(path: str) -> Tuple[Dict[float, float], Dict[float, Tuple[int, int]]]:
         Separation (arcsec, 2 decimals) to contrast, at the S/N the curve targeted; a save file's
         separations without a finite, positive contrast are left out.
     counts : dict of float to tuple of 2 int
-        For a save file, per separation in ``curve``, the number of position angles averaged and
-        the number the run was set up for (more than the rows saved if it stopped early); empty
-        for a PDF.
+        Per separation in ``curve``, the number of position angles averaged and the number the
+        run was set up for. For a save file: its finite, positive values, of every position angle
+        (more than the rows saved if it stopped early). For a PDF: the complete position angles'
+        gray curves with a point there, of all gray curves (``idl_curve_pdf.gray_table``); empty
+        if its gray curves cannot be counted.
     """
     if path.lower().endswith(".sav"):
         c, pa, sep, _ = read_contrast_sav(path)
@@ -73,7 +78,16 @@ def load(path: str) -> Tuple[Dict[float, float], Dict[float, Tuple[int, int]]]:
                 curve[round(float(r), 2)] = float(np.mean(c[ok, j]))
                 counts[round(float(r), 2)] = (int(ok.sum()), int(pa.size))
         return curve, counts
-    return {round(float(r), 2): float(v) for r, v in read_curves(path)["mean"]}, {}
+    d = read_curves(path)
+    curve = {round(float(r), 2): float(v) for r, v in d["mean"]}
+    try:
+        seps, vals, n_done, _ = gray_table(d)
+    except SystemExit:
+        return curve, {}
+    v = vals[:n_done]
+    counts = {s: (int((np.isfinite(v[:, j]) & (v[:, j] > 0)).sum()), int(vals.shape[0]))
+              for j, s in enumerate(seps) if s in curve}
+    return curve, counts
 
 
 def main(argv=None) -> int:

@@ -11,7 +11,9 @@ the projected separation in au on the top axis.
 
 With ``--bands``, each curve gets a band of ±1 sample standard deviation (ddof 1) over position
 angle, centered on the plotted value: for a run, of its settled (converged or accepted) positions'
-contrasts in ``final_grid/curve.json``, whose median the curve is; for an IDL point, of the
+contrasts in ``final_grid/curve.json``, whose median the curve is (a blocked position, which has no
+contrast, counts above the settled ones in that median where the run's ``curve.txt`` does so, as
+klip-tpe's newer runs do, and is left out where it does not); for an IDL point, of the
 position angles that the IDL version it came from averages, read from the data set's scatter table
 (``idl_pa_scatter.py``). KLIP-TPE bands are filled and IDL bands hatched, in the curve's color.
 Where the value minus the standard deviation is not positive, the band's lower edge runs off the
@@ -19,7 +21,8 @@ bottom of the plot (log axis); the CSV keeps the true edge.
 
 With ``--clip SIGMA``, the contrasts of each separation are sigma-clipped over position angle
 (``pa_clip.py``: iterative, median-centered) before the curves and bands are taken, for every
-curve alike: a run's curve is then the median of its settled contrasts that survive the clip, and
+curve alike: a run's curve is then the median of its settled contrasts that survive the clip (with
+its blocked positions counted as in its ``curve.txt``), and
 an IDL data set's curve at each separation the deepest of its versions' clipped means, from scatter
 tables written with the same ``--clip``.
 
@@ -74,6 +77,9 @@ OUT_CSV : file
     ``--bands`` or ``--clip`` also ``sd`` (the standard deviation over position angle), ``n``
     (the position angles it is over), ``n_clipped`` (those clipped), ``band_low`` and
     ``band_high`` (contrast minus and plus ``sd``), before ``source``.
+stdout : text
+    The plotted values per curve; with ``--bands`` or ``--clip`` also each run's blocked
+    final-grid positions and how its median counts them.
 """
 import argparse
 import csv
@@ -180,12 +186,34 @@ def read_idl_best(path: str, columns: Sequence[str]) -> Tuple[np.ndarray, np.nda
     return np.array(sep), np.array(best), src
 
 
-def read_final_positions(run_dir: str, sep: np.ndarray, contrast: np.ndarray, clip: Optional[float] = None
+def _median_above(v: np.ndarray, n_above: int) -> float:
+    """Return the median of contrasts with some positions counted above all of them.
+
+    Parameters
+    ----------
+    v : ndarray, shape (m,)
+        Settled contrasts at one separation, where m is their number.
+    n_above : int
+        Positions counted above every settled contrast (blocked positions, which have none).
+
+    Returns
+    -------
+    median : float
+        The median of the m + `n_above` values; inf when the positions counted above reach the
+        middle.
+    """
+    return float(np.median(np.concatenate([v, np.full(n_above, np.inf)]))) if n_above else float(np.median(v))
+
+
+def read_final_positions(run_dir: str, sep: np.ndarray, contrast: np.ndarray, clip: Optional[float] = None,
+                         notes: Optional[List[str]] = None
                          ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return a run's curve, its standard deviation over position angle and the counts, after an optional clip.
 
     The contrasts are those of the settled (converged or accepted) positions in
-    ``final_grid/curve.json``, whose median is the curve.
+    ``final_grid/curve.json``, whose median is the curve. A blocked position has no contrast:
+    klip-tpe's newer runs count it above the settled ones in that median, older ones leave it out.
+    Each separation takes whichever of the two reproduces ``curve.txt``, and keeps it after a clip.
 
     Parameters
     ----------
@@ -199,23 +227,31 @@ def read_final_positions(run_dir: str, sep: np.ndarray, contrast: np.ndarray, cl
     clip : float or None, default None
         Clipping threshold over position angle, in standard deviations (``pa_clip.sigma_clip_mask``);
         None keeps every settled contrast.
+    notes : list of str or None, default None
+        A list to report the blocked positions in (see Returns); None reports nothing.
 
     Returns
     -------
     curve : ndarray, shape (n,)
-        Median of the settled contrasts kept at each separation; `contrast` itself without a clip.
+        Median of the settled contrasts kept at each separation, blocked positions counted as in
+        ``curve.txt``; `contrast` itself without a clip.
     sd : ndarray, shape (n,)
         Sample standard deviation (ddof 1) of the settled contrasts kept; NaN where fewer than two.
     count : ndarray of int, shape (n,)
         Number of settled contrasts kept at each separation.
     n_clipped : ndarray of int, shape (n,)
         Number of settled contrasts clipped at each separation.
+    notes : list of str
+        Changed in place, not returned: one line appended per separation with a blocked position,
+        giving how many and whether the median counts them above the settled contrasts or leaves
+        them out [notes given].
 
     Raises
     ------
     SystemExit
         If ``curve.json`` does not match ``curve.txt``: other separations, or a median of the
-        settled contrasts that differs from the curve by more than 0.01 %.
+        settled contrasts that differs from the curve by more than 0.01 % with the blocked
+        positions counted above them and with them left out.
     """
     path = os.path.join(run_dir, "final_grid", "curve.json")
     with open(path) as f:
@@ -228,14 +264,23 @@ def read_final_positions(run_dir: str, sep: np.ndarray, contrast: np.ndarray, cl
     for i in range(sep.size):
         v = np.array([p["contrast"] for p in js["positions"] if p["sep_index"] == i and p["status"] in SETTLED],
                      float)
-        if v.size and abs(np.median(v) / contrast[i] - 1.0) > 1e-4:
-            raise SystemExit(f"{path}: median of the settled contrasts at {sep[i]:.2f}\" is {np.median(v):.4e}, "
-                             f"not the curve's {contrast[i]:.4e}")
+        n_blocked = sum(1 for p in js["positions"] if p["sep_index"] == i and p["status"] == "blocked")
+        above = 0
+        if v.size:
+            if n_blocked and abs(_median_above(v, n_blocked) / contrast[i] - 1.0) <= 1e-4:
+                above = n_blocked
+            elif abs(np.median(v) / contrast[i] - 1.0) > 1e-4:
+                raise SystemExit(f"{path}: median of the settled contrasts at {sep[i]:.2f}\" is {np.median(v):.4e}"
+                                 + (f" ({_median_above(v, n_blocked):.4e} with the {n_blocked} blocked counted above)"
+                                    if n_blocked else "") + f", not the curve's {contrast[i]:.4e}")
+        if n_blocked and notes is not None:
+            notes.append(f"{sep[i]:.2f}\": {n_blocked} blocked, " + (f"counted above the {v.size} settled in the median"
+                                                                  if above else "left out of the median"))
         if clip and v.size:
             keep = sigma_clip_mask(v, clip)
             n_clipped[i] = int(v.size - keep.sum())
             v = v[keep]
-            curve[i] = np.median(v)
+            curve[i] = _median_above(v, above)
         count[i] = v.size
         if v.size > 1:
             sd[i] = v.std(ddof=1)
@@ -352,7 +397,8 @@ def apply_box_style(ax, top_axis=None) -> None:
 def plot(out_png: str, runs: Sequence[Tuple[str, str, str]], idls: Sequence[Tuple[str, str, str, str]],
          title: str, distance_pc: float, xlim: Tuple[float, float], ylim=None, out_pdf=None,
          out_csv=None, bands: bool = False, idl_scatter: Optional[Dict[str, str]] = None,
-         clip: Optional[float] = None) -> List[Tuple[str, float, float, str, float, int, int]]:
+         clip: Optional[float] = None, notes: Optional[List[str]] = None
+         ) -> List[Tuple[str, float, float, str, float, int, int]]:
     """Draw the curves (and their ±1σ bands) and write the figure (and the table of plotted values).
 
     Parameters
@@ -384,6 +430,9 @@ def plot(out_png: str, runs: Sequence[Tuple[str, str, str]], idls: Sequence[Tupl
     clip : float or None, default None
         Clipping threshold over position angle, in standard deviations, for every curve; None
         keeps every value.
+    notes : list of str or None, default None
+        A list to report the runs' blocked final-grid positions in, with `bands` or `clip` (see
+        Returns); None reports nothing.
 
     Returns
     -------
@@ -391,6 +440,9 @@ def plot(out_png: str, runs: Sequence[Tuple[str, str, str]], idls: Sequence[Tupl
         Curve label, separation (arcsec), contrast, source, standard deviation over position angle,
         the values it is over and the values clipped, for every plotted point (the last three NaN,
         0 and 0 without `bands` or `clip`); also written to `out_csv` when given.
+    notes : list of str
+        Changed in place, not returned: per run, one line per separation with a blocked position,
+        prefixed by the run's label (``read_final_positions``) [notes given, with `bands` or `clip`].
     """
     plt.rcParams.update({"font.family": "sans-serif",
                          "font.sans-serif": ["Helvetica", "Arial", "Liberation Sans", "DejaVu Sans"],
@@ -404,7 +456,10 @@ def plot(out_png: str, runs: Sequence[Tuple[str, str, str]], idls: Sequence[Tupl
     for label, color, run_dir in runs:
         sep, c = read_final_curve(run_dir)
         if scatter:
-            c, sd, n, nc = read_final_positions(run_dir, sep, c, clip)
+            run_notes: List[str] = []
+            c, sd, n, nc = read_final_positions(run_dir, sep, c, clip, notes=run_notes)
+            if notes is not None:
+                notes += [f"{label} at {x}" for x in run_notes]
         else:
             sd, n, nc = np.full(sep.size, np.nan), np.zeros(sep.size, int), np.zeros(sep.size, int)
         keep = (sep >= xlim[0]) & (sep <= xlim[1])
@@ -539,8 +594,9 @@ def main(argv=None) -> None:
     unknown = sorted(set(scatter) - {lab for lab, _, _, _ in a.idl})
     if unknown:
         raise SystemExit(f"--idl-scatter for no --idl: {', '.join(unknown)}")
+    notes: List[str] = []
     rows = plot(a.out_png, a.run, a.idl, a.title, a.distance_pc, tuple(a.xlim), a.ylim, a.pdf, a.csv,
-                bands=a.bands, idl_scatter=scatter, clip=a.clip)
+                bands=a.bands, idl_scatter=scatter, clip=a.clip, notes=notes)
     for label in dict.fromkeys(r[0] for r in rows):
         if a.bands or a.clip:
             pts = ", ".join(f'{s:.2f}" {v:.3g} ± {e:.2g} [{k}' + (f" -{q}]" if q else "]")
@@ -551,6 +607,8 @@ def main(argv=None) -> None:
     if a.clip:
         print(f"clipped over position angle at {a.clip:g} sigma (median-centered, iterated); "
               "[n -k]: n values kept, k clipped")
+    if a.bands or a.clip:
+        print("blocked final-grid positions: " + ("; ".join(notes) if notes else "none"))
     if a.bands:
         low = [f'{lab} at {s:.2f}" ({v:.3g} - {e:.3g})' for lab, s, v, _, e, _, _ in rows
                if math.isfinite(e) and v - e <= 0]

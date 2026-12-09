@@ -11,7 +11,8 @@ centered on the plotted IDL curve. A save file (``*_contrast_output.sav`` of
 ``contrastcurve_nomic.pro``, read with ``../procyon4_2026-11/idl_sav.py``) gives ``curves``, one
 row per position angle measured (a run stopped early saved fewer rows than position angles); only
 finite, positive contrasts count, as in the tables (NaN is a test not recovered within the trial
-cap, 0 a failed test). A PDF gives its gray curves (``../procyon4_2026-11/idl_curve_pdf.py``). A PDF drawn before
+cap, 0 a failed test). A PDF gives its gray curves (``../procyon4_2026-11/idl_curve_pdf.py``,
+``gray_table``), which have no point where a test was not recovered or failed. A PDF drawn before
 its last test finished holds unfinished position angles: with test k of N under way (the title's
 "Test k / N", N the number of position angles times the n_sep separations), the first
 (k - 1) // n_sep position angles are complete, since the tests run one position angle at a time,
@@ -51,7 +52,6 @@ OUT_CSV : file
 import argparse
 import csv
 import os
-import re
 import sys
 from typing import Dict, List, Optional, Tuple
 
@@ -60,7 +60,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "procyon4_2026-11"))
-from idl_curve_pdf import read_curves  # noqa: E402
+from idl_curve_pdf import gray_table, read_curves  # noqa: E402
 from idl_sav import read_contrast_sav  # noqa: E402
 from pa_clip import sigma_clip_mask  # noqa: E402
 
@@ -152,7 +152,7 @@ def scatter_pdf(path: str, clip: Optional[float] = None) -> Tuple[Dict[float, St
     -------
     stats : dict of float to tuple
         Separation (arcsec, 2 decimals) to the statistics of the gray curves of the complete
-        position angles (see `_stats`).
+        position angles that have a point there (see `_stats`).
     n_pa : int
         Number of gray curves (position angles) in the PDF.
     note : str
@@ -165,30 +165,16 @@ def scatter_pdf(path: str, clip: Optional[float] = None) -> Tuple[Dict[float, St
     Raises
     ------
     SystemExit
-        If the gray curves do not share one set of separations, the counter does not match them,
-        no position angle is complete or the black line differs from the mean of the complete
-        position angles by more than `BLACK_TOL`.
+        If the gray curves cannot be put on one grid of separations or the counter does not match
+        them (``idl_curve_pdf.gray_table``), no position angle is complete or the black line differs
+        from the mean of the complete position angles by more than `BLACK_TOL`.
     """
     d = read_curves(path)
-    gray = d["pa"]
-    n_pa = len(gray)
-    if not n_pa:
-        raise SystemExit(f"{path}: no gray curves")
-    seps = [round(float(r), 2) for r, _ in gray[0]]
-    if any([round(float(r), 2) for r, _ in g] != seps for g in gray):
-        raise SystemExit(f"{path}: the gray curves do not share one set of separations")
-    vals = np.array([[float(v) for _, v in g] for g in gray])
-    n_sep = len(seps)
-    m = re.search(r"Test\s+(\d+)\s*/\s*(\d+)", d.get("title") or "")
-    if m:
-        k, n_tests = int(m.group(1)), int(m.group(2))
-        if n_tests != n_pa * n_sep:
-            raise SystemExit(f"{path}: counter {k}/{n_tests} does not match {n_pa} position angles "
-                             f"x {n_sep} separations")
-        n_done = min(n_pa, (k - 1) // n_sep)
-        counter = f"test {k} of {n_tests}"
-    else:
-        n_done, counter = n_pa, "no test counter"
+    try:
+        seps, vals, n_done, counter = gray_table(d)
+    except SystemExit as e:
+        raise SystemExit(f"{path}: {e}")
+    n_pa = vals.shape[0]
     if n_done < 1:
         raise SystemExit(f"{path}: no complete position angle ({counter})")
     black = {round(float(r), 2): float(v) for r, v in d["mean"]}

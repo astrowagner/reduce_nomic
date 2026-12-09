@@ -142,6 +142,31 @@ def _scatter_csv(path, rows, clip=""):
     return path
 
 
+def test_blocked_counted_above_as_newer_runs_do(tmp_path):
+    """A run whose curve counts its blocked position above the settled ones keeps that after a clip."""
+    # six settled contrasts, one far below the rest, as the joint Feb 2022 run's 0.35"; and one blocked
+    vals = [5.0e-4, 6.0e-4, 4.0e-4, 5.5e-4, 1.66e-5, 6.5e-4]
+    _write_run(tmp_path / "run", [0.35], [vals + [None]], [["converged"] * 4 + ["accepted", "converged", "blocked"]])
+    above = float(np.median(vals + [np.inf]))
+    assert above != pytest.approx(float(np.median(vals)))
+    notes = []
+    curve, sd, n, nc = ppc.read_final_positions(str(tmp_path / "run"), np.array([0.35]), np.array([above]),
+                                                notes=notes)
+    assert curve[0] == above and n[0] == 6 and nc[0] == 0
+    assert notes == ['0.35": 1 blocked, counted above the 6 settled in the median']
+    # the outlier lies 2.42 standard deviations from the median, so a 2-sigma clip drops it
+    curve, sd, n, nc = ppc.read_final_positions(str(tmp_path / "run"), np.array([0.35]), np.array([above]), clip=2.0)
+    kept = [v for v in vals if v != 1.66e-5]
+    assert (n[0], nc[0]) == (5, 1)
+    assert curve[0] == pytest.approx(np.median(kept + [np.inf])) and sd[0] == pytest.approx(np.std(kept, ddof=1))
+    # a run that leaves its blocked position out is read as before, and says so
+    notes = []
+    ppc.read_final_positions(str(tmp_path / "run"), np.array([0.35]), np.array([np.median(vals)]), notes=notes)
+    assert notes == ['0.35": 1 blocked, left out of the median']
+    with pytest.raises(SystemExit, match=r"with the 1 blocked counted above"):
+        ppc.read_final_positions(str(tmp_path / "run"), np.array([0.35]), np.array([7e-4]))
+
+
 def test_idl_scatter_takes_the_version_each_point_came_from(tmp_path):
     """Each IDL point gets the standard deviation of its own version, whose mean must match it."""
     path = _scatter_csv(tmp_path / "scatter.csv", [("0.40", (1e-3, 1e-3, 2e-4, 20, 0), (9e-4, 9e-4, 3e-4, 19, 0)),

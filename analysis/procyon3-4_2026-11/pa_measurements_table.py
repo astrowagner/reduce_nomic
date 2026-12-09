@@ -57,8 +57,8 @@ OUT_CSV : file
     - ``pa_deg``: position angle east of north (north up, east left): KLIP-TPE's angle, or the IDL
       angle minus 90 (modulo 360); empty for a PDF.
     - ``status``: converged, accepted or blocked (KLIP-TPE); measured, failed (0) or not recovered
-      (NaN) (save file); measured or unfinished (PDF, the gray curves past the complete position
-      angles).
+      (NaN) (save file); measured, no point drawn (not recovered or failed: the plot draws neither)
+      or unfinished (PDF, the gray curves past the complete position angles).
     - ``contrast_snr5``: the contrast at S/N 5; empty where none (for a PDF's unfinished curve, the
       value drawn).
     - ``n_reductions``, ``last_snr`` and ``reductions``: KLIP-TPE's number of reductions, the S/N of
@@ -75,7 +75,6 @@ import csv
 import json
 import math
 import os
-import re
 import sys
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
@@ -85,7 +84,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "procyon4_2026-11"))
-from idl_curve_pdf import read_curves  # noqa: E402
+from idl_curve_pdf import gray_table, read_curves  # noqa: E402
 from idl_sav import read_contrast_sav  # noqa: E402
 from pa_clip import sigma_clip_mask  # noqa: E402
 
@@ -211,18 +210,18 @@ def idl_rows(data_set: str, label: str, path: str, archive: str) -> List[dict]:
                                  _value=v if ok else float("nan"), _set=(data_set, "IDL", label, round(float(s), 2))
                                  if ok else None))
         return rows
-    d = read_curves(path)
-    gray = d["pa"]
-    n_sep = len(gray[0])
-    m = re.search(r"Test\s+(\d+)\s*/\s*(\d+)", d.get("title") or "")
-    n_done = min(len(gray), (int(m.group(1)) - 1) // n_sep) if m else len(gray)
-    for j in range(n_sep):
-        for i, g in enumerate(gray):
-            s, v = float(g[j][0]), float(g[j][1])
+    try:
+        seps, vals, n_done, _ = gray_table(read_curves(path))
+    except SystemExit as e:
+        raise SystemExit(f"{path}: {e}")
+    for j, s in enumerate(seps):
+        for i in range(vals.shape[0]):
+            v = float(vals[i, j])
             done = i < n_done
             ok = done and math.isfinite(v) and v > 0
+            st = "unfinished" if not done else ("measured" if ok else "no point drawn (not recovered or failed)")
             rows.append(dict(base, separation_arcsec=f"{s:.2f}", position_index=str(i), angle_in_file_deg="",
-                             pa_deg="", status="measured" if done else "unfinished", contrast_snr5=_f(v),
+                             pa_deg="", status=st, contrast_snr5=_f(v),
                              note="gray curve in drawing order; the PDF has no angles",
                              _value=v if ok else float("nan"),
                              _set=(data_set, "IDL", label, round(s, 2)) if ok else None))
