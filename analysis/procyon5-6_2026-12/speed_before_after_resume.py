@@ -9,16 +9,23 @@ resume: (A) trials dispatched in the window over the time from the first dispatc
 records, each the last 25 trials, over their summed spans.  The search's own trend at the old settings shows in
 trials scored each clock hour, by lane and by phase, since its trials grow costlier as TPE settles.
 
+Each lane's cost in a window comes from the trials of count (A): jobs a trial, and the seconds a trial and a job
+as the workers timed them (a CPU worker process' seconds, or a card's).  Given each period's CPU worker budget
+(``--cores``, the cores the log's ``parallel:`` line gives) and threads a job (``--threads``), one card is also put
+in cores two ways: a card's trials an hour over the CPU lane's trials an hour per core, and a CPU trial's
+core-seconds (worker seconds times threads a job) over a card trial's seconds.
+
 Usage: speed_before_after_resume.py RESULTS_JSONL CARD_LANES_JSONL --annulus N --resume T
-       [--before S] [--n-iter N] [--tz TZ]
+       [--before S] [--n-iter N] [--cores C_BEFORE C_AFTER] [--threads T_BEFORE T_AFTER] [--tz TZ]
 
 Returns
 -------
 stdout
     Each annulus' trials, clock span, trials an hour and minutes from the last annulus' last score to its first
     dispatch (the last annulus' steps after its search and this one's setup); annulus N's trials scored each clock
-    hour by lane and by phase; the trials an hour before and after counted three ways, by lane, with the cards'
-    busy fraction and card seconds a trial; and the hours left in annulus N at each speed.
+    hour by lane and by phase; the trials an hour before and after counted three ways, by lane, with the CPU
+    workers' and cards' busy fractions; each lane's jobs and seconds a trial and seconds a job; one card in cores
+    [--cores and --threads given]; and the hours left in annulus N at each speed [--n-iter given].
 """
 import argparse
 import json
@@ -41,7 +48,9 @@ def read_records(path):
     records : pandas.DataFrame
         One row per record with times: ``ann`` (the annulus counted from 0, as the records count them), ``index``
         (the trial's number in its annulus), ``phase``, ``lane`` (-1 for the CPU workers, else the card),
-        ``t0`` (dispatch, Unix seconds), ``wall`` (seconds to the score) and ``ts`` (the score's time).
+        ``t0`` (dispatch, Unix seconds), ``wall`` (seconds to the score), ``ts`` (the score's time), and the
+        trial's jobs and their seconds as the workers timed them, ``cpu_jobs`` and ``cpu_s`` on the CPU workers,
+        ``card_jobs`` and ``card_s`` on a card (``meta.job`` and ``meta.job_clean`` together).
     """
     rows = []
     with open(path) as f:
@@ -50,8 +59,13 @@ def read_records(path):
                 continue
             r = json.loads(line)
             m = r.get("meta") or {}
+            parts = [m.get("job") or {}, m.get("job_clean") or {}]
             rows.append(dict(ann=r.get("annulus"), index=r.get("index"), phase=r.get("phase"),
-                             lane=m.get("trial_card", -1), t0=m.get("t_dispatch"), wall=r.get("wall_s")))
+                             lane=m.get("trial_card", -1), t0=m.get("t_dispatch"), wall=r.get("wall_s"),
+                             cpu_jobs=sum((p.get("cpu") or {}).get("jobs", 0) for p in parts),
+                             cpu_s=sum((p.get("cpu") or {}).get("s", 0.0) for p in parts),
+                             card_jobs=sum((p.get(k) or {}).get("jobs", 0) for p in parts for k in p if k.startswith("card")),
+                             card_s=sum((p.get(k) or {}).get("s", 0.0) for p in parts for k in p if k.startswith("card"))))
     d = pd.DataFrame(rows).dropna(subset=["t0", "wall"])
     d["ts"] = d.t0 + d.wall
     return d
@@ -158,8 +172,8 @@ def hourly(d, annulus, tz):
     return pd.concat([by_lane, by_phase], axis=1)
 
 
-def window_lines(d, lanes, annulus, lo, hi, label, tz):
-    """Count an annulus' trials an hour in one window three ways, with each lane's share.
+def window_lines(d, lanes, annulus, lo, hi, label, tz, cores=None, threads=None):
+    """Count an annulus' trials an hour in one window three ways, with each lane's share and cost.
 
     Parameters
     ----------
@@ -175,17 +189,25 @@ def window_lines(d, lanes, annulus, lo, hi, label, tz):
         The window's name.
     tz : str
         IANA time zone for the clock times.
+    cores : float or None, default None
+        The CPU workers' budget in cores in the window, as the log's ``parallel:`` line gives it; with
+        ``threads``, one card is put in cores. None leaves that out.
+    threads : float or None, default None
+        Threads a CPU job in the window, the ``parallel:`` line's base (a long job may get more).
 
     Returns
     -------
     lines : list of str
-        The window's counts (A), (B) and (C), described in the module's doc.
+        The window's counts (A), (B) and (C), described in the module's doc; the CPU workers' and the cards'
+        busy fractions; each lane's trials an hour, median jobs a trial, median and mean seconds a trial and
+        seconds a job over count (A)'s trials; and one card in cores two ways [cores and threads given].
     rate_b : float
         Trials scored an hour in the window, count (B).
     """
     a = d[(d.ann == annulus - 1) & (d.phase != "seed")]
     disp = a[(a.t0 >= lo) & (a.ts <= hi)]
-    rate_a = len(disp) / ((disp.ts.max() - disp.t0.min()) / 3600.0)
+    span_a = (disp.ts.max() - disp.t0.min()) / 3600.0
+    rate_a = len(disp) / span_a
     n_b = int(((a.ts > lo) & (a.ts <= hi)).sum())
     rate_b = n_b / ((hi - lo) / 3600.0)
     s = lanes[(lanes.ann == annulus) & (lanes.t_start >= lo - 1) & (lanes.t_end <= hi + 1)]
@@ -194,16 +216,36 @@ def window_lines(d, lanes, annulus, lo, hi, label, tz):
     per_lane = ", ".join([f"CPU {s.cpu_n.sum() / h:.0f}"] + [f"{c.replace('card', 'card ')} {s[c + '_n'].sum() / h:.0f}"
                                                             for c in cards])
     busy = " / ".join(f"{np.average(s[c + '_busy'], weights=s.span):.0%}" for c in cards)
+    cpu_busy = np.average(s.cpu_busy, weights=s.span)
     card_s = " / ".join(f"{(s[c + '_busy'] * s.span).sum() / s[c + '_n'].sum():.1f}" for c in cards)
-    return [f"  {label}, {clock(lo, tz)} to {clock(hi, tz)}:",
-            f"    (A) {len(disp)} trials dispatched, first dispatch to last score: {rate_a:.0f} an hour",
-            f"    (B) {n_b} trials scored in the window's {(hi - lo) / 3600:.2f} h: {rate_b:.0f} an hour",
-            f"    (C) {len(s)} lane records, {int(s.trials.sum())} trials in {h:.2f} h: {s.trials.sum() / h:.0f} an hour "
-            f"({per_lane}); cards busy {busy}, card s a trial {card_s}"], rate_b
+    lines = [f"  {label}, {clock(lo, tz)} to {clock(hi, tz)}:",
+             f"    (A) {len(disp)} trials dispatched, first dispatch to last score: {rate_a:.0f} an hour",
+             f"    (B) {n_b} trials scored in the window's {(hi - lo) / 3600:.2f} h: {rate_b:.0f} an hour",
+             f"    (C) {len(s)} lane records, {int(s.trials.sum())} trials in {h:.2f} h: {s.trials.sum() / h:.0f} an hour "
+             f"({per_lane}); CPU workers busy {cpu_busy:.0%}, cards busy {busy}, card s a trial {card_s}",
+             "    cost of (A)'s trials, as the workers timed their jobs:"]
+    cpu = disp[disp.lane < 0]
+    lines.append(f"      CPU workers: {len(cpu)} trials, {len(cpu) / span_a:.0f} an hour; {cpu.cpu_jobs.median():.0f} jobs a "
+                 f"trial; worker s a trial median {cpu.cpu_s.median():.0f}, mean {cpu.cpu_s.mean():.0f}; "
+                 f"worker s a job {cpu.cpu_s.sum() / cpu.cpu_jobs.sum():.1f}")
+    for card in sorted(disp.lane[disp.lane >= 0].unique()):
+        g = disp[disp.lane == card]
+        lines.append(f"      card {int(card)}: {len(g)} trials, {len(g) / span_a:.0f} an hour; {g.card_jobs.median():.0f} jobs "
+                     f"a trial; card s a trial median {g.card_s.median():.1f}, mean {g.card_s.mean():.1f}; card s a job "
+                     f"{g.card_s.sum() / g.card_jobs.sum():.2f}")
+    if cores and threads:
+        on_card = disp[disp.lane >= 0]
+        per_card = len(on_card) / span_a / max(on_card.lane.nunique(), 1)
+        per_core = len(cpu) / span_a / cores
+        core_s = threads * cpu.cpu_s.mean()
+        lines.append(f"      one card in cores: {per_card:.0f} trials an hour a card over {per_core:.2f} a core of "
+                     f"{cores:.0f} = {per_card / per_core:.0f}; a CPU trial's {core_s:.0f} core s ({threads:.0f} threads "
+                     f"a job) over a card trial's {on_card.card_s.mean():.1f} s = {core_s / on_card.card_s.mean():.0f}")
+    return lines, rate_b
 
 
 def main(argv=None):
-    """Print the speed before the pause and since the resume, and the hours left in the annulus.
+    """Print the speed and each lane's cost before the pause and since the resume, and the hours left in the annulus.
 
     Parameters
     ----------
@@ -224,6 +266,10 @@ def main(argv=None):
                     help="seconds of the old settings kept, back from the pause's last score (default 3000)")
     ap.add_argument("--n-iter", type=int, default=None,
                     help="the annulus' evaluations in all, its seed included as the log counts them, for the hours left")
+    ap.add_argument("--cores", type=float, nargs=2, default=(None, None), metavar=("BEFORE", "AFTER"),
+                    help="the CPU workers' budget in cores before the pause and since the resume (the log's parallel: lines)")
+    ap.add_argument("--threads", type=float, nargs=2, default=(None, None), metavar=("BEFORE", "AFTER"),
+                    help="threads a CPU job before the pause and since the resume (the parallel: lines' base)")
     ap.add_argument("--tz", default="America/Phoenix", help="time zone for clock times (default America/Phoenix)")
     a = ap.parse_args(argv)
     d, lanes = read_records(a.results), read_lanes(a.lanes)
@@ -236,8 +282,10 @@ def main(argv=None):
     print(hourly(d, a.annulus, a.tz).to_string())
     print(f"\npaused after the score at {clock(paused, a.tz)}; resumed process started {clock(a.resume, a.tz)}, "
           f"first dispatch {clock(first_after, a.tz)} ({(first_after - a.resume) / 60:.1f} min of setup)")
-    lb, rb = window_lines(d, lanes, a.annulus, paused - a.before, paused, "before the pause", a.tz)
-    la, ra = window_lines(d, lanes, a.annulus, first_after, ann.ts.max(), "since the resume", a.tz)
+    lb, rb = window_lines(d, lanes, a.annulus, paused - a.before, paused, "before the pause", a.tz,
+                          a.cores[0], a.threads[0])
+    la, ra = window_lines(d, lanes, a.annulus, first_after, ann.ts.max(), "since the resume", a.tz,
+                          a.cores[1], a.threads[1])
     print("\n".join(lb + la))
     print(f"  since the resume over before the pause, count (B): {ra / rb:.2f}")
     if a.n_iter:
