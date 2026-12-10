@@ -22,6 +22,7 @@
 #
 # Environment
 #   PY             Python with klip-tpe's dependencies (default python3)
+#   WORKERS        the resume script's worker budget, as Kevin sets it before the script (default auto)
 #
 # Writes
 #   OUT_DIR/LABEL.args       the captured command line, NUL-separated
@@ -62,7 +63,7 @@ printf '#!/usr/bin/env bash\nprintf "%%s\\0" "$@" > "${ARGS_OUT:?}"\n' > "${STUB
 printf '#!/usr/bin/env bash\necho "stub klip-tpe: not to be run"; exit 1\n' > "${STUB:?}/klip-tpe"
 chmod +x "${STUB:?}/python" "${STUB:?}/klip-tpe"
 
-ARGS_OUT="${OUT:?}/${LABEL:?}.args" KT="${STUB:?}/klip-tpe" WORKERS=auto bash "${RESUME:?}" "$@"
+ARGS_OUT="${OUT:?}/${LABEL:?}.args" KT="${STUB:?}/klip-tpe" WORKERS="${WORKERS:-auto}" bash "${RESUME:?}" "$@"
 [ -s "${OUT:?}/${LABEL:?}.args" ] || { echo "the capture wrote nothing"; exit 1; }
 
 "${PY:?}" "${PARSE:?}" --kt-src "${KT_SRC:?}" "${OUT:?}/${LABEL:?}.args" > "${OUT:?}/${LABEL:?}_parse.txt" 2>&1 || {
