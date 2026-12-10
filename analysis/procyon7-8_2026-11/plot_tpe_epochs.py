@@ -2,10 +2,11 @@
 """Draw several KLIP-TPE runs' final-image contrast curves in one boxed plot, styled by epoch.
 
 Each run is drawn at its final-image grid's separations, the median over position angle in its
-``final_grid/curve.txt``, in its color and in one of two styles, so that runs of two epochs can
-share the plot: ``solid`` (a solid line with filled circles, as ``plot_procyon_curves.py`` draws a
-run) or ``dotted`` (a dotted line with open circles). Another marker can replace the circles, to
-set apart a run that covers other separations of the same data set with another setup. The axes,
+``final_grid/curve.txt``, in its color and in one of three styles, so that runs of up to three
+epochs can share the plot: ``solid`` (a solid line with filled circles, as
+``plot_procyon_curves.py`` draws a run), ``dotted`` (a dotted line with open circles) or ``dashed``
+(a dashed line with filled circles). Another marker can replace the circles, to set apart a run
+that covers other separations of the same data set with another setup, or a third epoch. The axes,
 fonts and sizes are those of
 ``plot_procyon_curves.py``: a closed box with inward major and minor ticks on all four sides, the
 projected separation in au on the top axis, and a frameless two-column legend filled column by
@@ -21,8 +22,9 @@ OUT_PNG : str
     PNG to write.
 --run LABEL COLOR STYLE RUN_DIR : str, repeatable
     A finished KLIP-TPE run: its legend label, its color (hex), its style and its directory,
-    holding ``final_grid/curve.txt``. The style is ``solid`` or ``dotted``, optionally followed by
-    ``:`` and a matplotlib marker to draw in place of the circles (``dotted:D``, open diamonds).
+    holding ``final_grid/curve.txt``. The style is ``solid``, ``dotted`` or ``dashed``, optionally
+    followed by ``:`` and a matplotlib marker to draw in place of the circles (``dotted:D``, open
+    diamonds; ``dashed:s``, filled squares).
 --title : str, default "Procyon at S/N 5: KLIP-TPE Final Images, Dec 2021 and Feb 2022"
     The plot's title.
 --distance-pc : float, default 3.51
@@ -67,8 +69,10 @@ sys.path.insert(0, os.path.join(HERE, "..", "procyon3-4_2026-11"))
 from plot_procyon_curves import DPI, FIGSIZE, MARKER, RUN_LW, apply_box_style, read_final_curve  # noqa: E402
 
 #: per style: the line style, the marker face color (None: the run's color) and the marker edge
-#: width (pt); the dotted style's dots are round caps of zero-length dashes, 2.2 line widths apart
-STYLES = {"solid": ("-", None, 1.0), "dotted": ((0, (0.1, 2.2)), "white", 1.2)}
+#: width (pt); the dotted style's dots are round caps of zero-length dashes, 2.2 line widths apart,
+#: and the dashed style's dashes 3.2 line widths long with gaps of 1.8
+STYLES = {"solid": ("-", None, 1.0), "dotted": ((0, (0.1, 2.2)), "white", 1.2),
+          "dashed": ((0, (3.2, 1.8)), None, 1.0)}
 
 
 def parse_style(style: str) -> Tuple[str, str]:
@@ -77,8 +81,8 @@ def parse_style(style: str) -> Tuple[str, str]:
     Parameters
     ----------
     style : str
-        ``solid`` or ``dotted``, optionally followed by ``:`` and a matplotlib marker, e.g.
-        ``dotted:D``.
+        ``solid``, ``dotted`` or ``dashed``, optionally followed by ``:`` and a matplotlib marker,
+        e.g. ``dotted:D``.
 
     Returns
     -------
