@@ -329,26 +329,65 @@ def _chunk_task(args) -> Dict:
                 "shifts": shifts.tolist(), "center": None, "center_idl": None, "center_gauss": None,
                 "center_used": None, "dropped": str(err), "corrs": [], "noises": [], "peaks": [],
                 "thumb": None, "binned": None, "angles": [], "exptimes": [], "coadds": []}
-    sel = select.measure_and_select(centered, ang, st, cn, pre=True)
-    res = {"chunk": c, "cn": cn, "n_in": int(centered.shape[0]), "bad": sel.bad.tolist(),
-           "shifts": shifts.tolist(), "center": list(center), "center_idl": diag.get("center_idl"),
-           "center_gauss": diag.get("center_gauss"), "center_used": diag.get("center_used"),
-           "dropped": None, "corrs": sel.corrs.tolist(),
-           "noises": sel.noises.tolist(), "peaks": sel.peaks.tolist(), "thumb": None}
-    if st.get("display") and centered.shape[0]:
+    thumb = None
+    if st.get("display") and centered.shape[0]:   # before the pre-clean's peak scaling, which is in place
         r = int(st["radius"])
         step = max(1, centered.shape[0] // 50)
         with warnings.catch_warnings():     # NaN channel-edge rows: all-NaN columns are expected
             warnings.simplefilter("ignore", RuntimeWarning)
-            res["thumb"] = np.nanmedian(centered[::step, r - 100:r + 100, r - 100:r + 100], axis=0).astype(np.float32)
+            thumb = np.nanmedian(centered[::step, r - 100:r + 100, r - 100:r + 100], axis=0).astype(np.float32)
+    out = preclean_and_bin(centered, ang, exp, coa, st, cn)
+    res = {"chunk": c, "cn": cn, "n_in": out["n_in"], "bad": out["bad"],
+           "shifts": shifts.tolist(), "center": list(center), "center_idl": diag.get("center_idl"),
+           "center_gauss": diag.get("center_gauss"), "center_used": diag.get("center_used"),
+           "dropped": None, "corrs": out["corrs"], "noises": out["noises"], "peaks": out["peaks"], "thumb": thumb}
+    res.update(binned=out["binned"], angles=out["angles"], exptimes=out["exptimes"], coadds=out["coadds"])
+    return res
+
+
+def preclean_and_bin(centered: np.ndarray, ang: np.ndarray, exp: np.ndarray, coa: np.ndarray, st: Dict,
+                     cn: int) -> Dict:
+    """Pre-clean, peak-scale and pre-bin one chunk's centered frames of one chop position.
+
+    The steps of ``_chunk_task`` after centering, kept apart so that frames centered elsewhere (another
+    pipeline's aligned frames) can go through the same pre-clean and pre-binning.
+
+    Parameters
+    ----------
+    centered : ndarray, float32, shape (m, 2 radius, 2 radius)
+        One chop position's frames of one chunk, star at (radius - 0.5, radius - 0.5), where m is their number.
+        Peak-scaled in place when ``st["pre_peak_scale"]`` and a frame is kept.
+    ang : ndarray, shape (m,)
+        Parallactic angle of each frame, degrees.
+    exp : ndarray, shape (m,)
+        Effective exposure time of each frame, seconds.
+    coa : ndarray, shape (m,)
+        COADD of each frame.
+    st : dict
+        Night settings (``select.measure_and_select``'s pre-clean thresholds, ``pre_peak_scale``, ``prebin``,
+        ``prebin_type``).
+    cn : int
+        1 for chop A, 2 for chop B.
+
+    Returns
+    -------
+    out : dict
+        ``n_in`` (m), ``bad`` (indices the pre-clean rejects), the pre-clean's ``corrs``, ``noises`` and
+        ``peaks`` (lists of m), and ``binned`` (float32, shape (b, 2 radius, 2 radius), or None when no frame is
+        kept), ``angles`` and ``exptimes`` (lists of b, binned) and ``coadds`` (list, the kept frames' COADD,
+        unbinned, as IDL saves them).
+    """
+    sel = select.measure_and_select(centered, ang, st, cn, pre=True)
+    out = {"n_in": int(centered.shape[0]), "bad": sel.bad.tolist(), "corrs": sel.corrs.tolist(),
+           "noises": sel.noises.tolist(), "peaks": sel.peaks.tolist()}
     if sel.keep.size == 0:
-        res.update(binned=None, angles=[], exptimes=[], coadds=[])
-        return res
+        out.update(binned=None, angles=[], exptimes=[], coadds=[])
+        return out
     if st["pre_peak_scale"]:                     # select.peak_scaled, in place to save memory
         centered /= np.nanmax(centered, axis=(1, 2))[:, None, None]
     b, ab, eb = binning.prebin(centered, ang[sel.keep], exp[sel.keep], st, index=sel.keep)
-    res.update(binned=b.astype(np.float32), angles=ab.tolist(), exptimes=eb.tolist(), coadds=coa[sel.keep].tolist())
-    return res
+    out.update(binned=b.astype(np.float32), angles=ab.tolist(), exptimes=eb.tolist(), coadds=coa[sel.keep].tolist())
+    return out
 
 
 def _start_median(mm: np.ndarray, start: int, hi: int, chops: Sequence[str], label: str, k: int) -> np.ndarray:
@@ -736,6 +775,98 @@ def _median_or_nan(cube: np.ndarray, even: bool = False) -> np.ndarray:
     return idl.median(cube, axis=0, even=even) if even else idl.median(cube, axis=0)
 
 
+def write_cube_products(res: Sequence[Dict], cn: int, st: Dict, out_dir: str, pre: str, side: str) -> Dict:
+    """Assemble one chop position's chunk results into the night's binned products and write them.
+
+    The last stage of ``reduce``: the chunks' binned frames are joined, their median PSF taken, interior NaNs
+    replaced, the IDL clean measured, the frames peak-scaled, and every product of the chop position written.
+
+    Parameters
+    ----------
+    res : sequence of dict
+        The chunk results of this chop position in chunk order, as ``_chunk_task`` returns them (``binned``,
+        ``angles``, ``exptimes``, ``coadds``, ``n_in``, ``bad``, ``center``, ``center_idl``, ``center_gauss``,
+        ``center_used``, ``dropped``, ``chunk``).
+    cn : int
+        1 for chop A (cube 1), 2 for chop B (cube 2).
+    st : dict
+        Night settings (``radius``, ``pxscale``, ``peak_scale``, ``center_method`` and the clean thresholds of
+        ``select.measure_and_select``).
+    out_dir : str
+        Output folder; no product may exist there yet.
+    pre : str
+        File-name prefix, ``<night>_<side>``.
+    side : str
+        ``left`` or ``right``, written into the cubes' headers.
+
+    Returns
+    -------
+    cube_summary : dict
+        The summary's entry for this chop position: ``frames_in``, ``pre_clean_bad``, ``binned``,
+        ``clean_bad``, ``final``, ``exptime_s`` (kept by the IDL clean), ``exptime_all_s``, ``angle_range``,
+        ``centers``, ``centers_idl``, ``centers_gauss``, ``center_fallbacks``, ``chunks_dropped``,
+        ``frames_dropped`` and ``frames_finite_column0``.
+    <pre>_cube<cn>_align_cen_median_PSF.fits, <pre>_cube<cn>_align_cen_bin.fits, <pre>_angles<cn>_bin.fits : file
+        Median of the binned frames before replacement; every binned frame, replaced and peak-scaled, with
+        ``XCEN`` = ``YCEN`` = radius - 0.5; their angles.
+    <pre>_frametags<cn>_bin.fits and .csv, <pre>_coadds<cn>_bin.csv : file
+        Each binned frame's angle, exposure, clean measures and IDL-clean flag; the kept frames' COADD.
+    <pre>_cube<cn>_align_cen_clean_bin.fits, _clean_median_PSF.fits, <pre>_angles<cn>_clean_bin.fits and .csv,
+    <pre>_coadds<cn>_clean_bin.csv : file
+        The same for the frames the IDL clean keeps.
+    """
+    parts = [r for r in res if r["binned"] is not None]
+    big = np.concatenate([r["binned"] for r in parts]) if parts else np.zeros((0, 2 * st["radius"], 2 * st["radius"]), np.float32)
+    big[big == 0] = np.nan
+    ang = np.concatenate([r["angles"] for r in parts]) if parts else np.zeros(0)
+    exp = np.concatenate([r["exptimes"] for r in parts]) if parts else np.zeros(0)
+    coa = np.concatenate([r["coadds"] for r in parts]) if parts else np.zeros(0)
+    write_fits(os.path.join(out_dir, f"{pre}_cube{cn}_align_cen_median_PSF.fits"), _median_or_nan(big, even=True))
+    n_col0 = int(sum(bool(np.isfinite(f[:, 0]).any()) for f in big))
+    rep = np.stack([binning.replace_interior_nans(f) for f in big]).astype(np.float32) if big.shape[0] else big
+    sel = select.measure_and_select(rep, ang, st, cn, pre=False)
+    every = select.peak_scaled(rep) if st["peak_scale"] else rep
+    head = {"RADIUS": int(st["radius"]), "XCEN": st["radius"] - 0.5, "YCEN": st["radius"] - 0.5,
+            "PXSCALE": st["pxscale"], "CHOP": "A" if cn == 1 else "B", "SIDE": side}
+    write_fits(os.path.join(out_dir, f"{pre}_cube{cn}_align_cen_bin.fits"), every,
+               dict(head, FRAMESEL="none: KLIP-TPE selects with frametags"))
+    fits.PrimaryHDU(np.asarray(ang, dtype=np.float64)).writeto(
+        os.path.join(out_dir, f"{pre}_angles{cn}_bin.fits"), overwrite=False)
+    keep_mask = np.zeros(rep.shape[0], dtype=bool)
+    keep_mask[sel.keep] = True
+    write_frame_tags(os.path.join(out_dir, f"{pre}_frametags{cn}_bin"), ang, exp, sel.corrs, sel.noises,
+                     select.ring_noise(rep, st) if rep.shape[0] else np.zeros(0), sel.peaks, keep_mask)
+    with open(os.path.join(out_dir, f"{pre}_coadds{cn}_bin.csv"), "x") as fh:
+        fh.write("coadd\n" + "".join(f"{int(x)}\n" for x in coa))
+    fin = every[sel.keep]
+    ang_f, exp_f = ang[sel.keep], exp[sel.keep]
+    coa_f = np.delete(coa, sel.bad[sel.bad < coa.size])
+    write_fits(os.path.join(out_dir, f"{pre}_cube{cn}_align_cen_clean_bin.fits"), fin,
+               dict(head, FRAMESEL="IDL clean thresholds"))
+    write_fits(os.path.join(out_dir, f"{pre}_cube{cn}_align_cen_clean_median_PSF.fits"), _median_or_nan(fin))
+    hdu = fits.PrimaryHDU(np.asarray(ang_f, dtype=np.float64))
+    hdu.writeto(os.path.join(out_dir, f"{pre}_angles{cn}_clean_bin.fits"), overwrite=False)
+    with open(os.path.join(out_dir, f"{pre}_angles{cn}_clean_bin.csv"), "x") as fh:
+        fh.write("frame,angle_deg,exptime_s\n")
+        for i, (a, e) in enumerate(zip(ang_f, exp_f)):
+            fh.write(f"{i},{a:.6f},{e:.6f}\n")
+    with open(os.path.join(out_dir, f"{pre}_coadds{cn}_clean_bin.csv"), "x") as fh:
+        fh.write("coadd\n" + "".join(f"{int(x)}\n" for x in coa_f))
+    return {"frames_in": int(sum(r["n_in"] for r in res)),
+            "pre_clean_bad": int(sum(len(r["bad"]) for r in res)),
+            "binned": int(big.shape[0]), "clean_bad": sel.bad.tolist(),
+            "final": int(fin.shape[0]), "exptime_s": float(np.sum(exp_f)),
+            "exptime_all_s": float(np.sum(exp)),
+            "angle_range": [float(np.min(ang_f)), float(np.max(ang_f))] if ang_f.size else None,
+            "centers": [r["center"] for r in res],
+            "centers_idl": [r.get("center_idl") for r in res],
+            "centers_gauss": [r.get("center_gauss") for r in res],
+            "center_fallbacks": int(sum(1 for r in res if r.get("center_used") not in (None, st.get("center_method", "gauss")))),
+            "chunks_dropped": [r["chunk"] for r in res if r.get("dropped")],
+            "frames_dropped": int(sum(r["n_in"] for r in res if r.get("dropped"))),
+            "frames_finite_column0": n_col0}
+
+
 def planned_outputs(pre: str) -> List[str]:
     """List the product file names one run writes.
 
@@ -962,57 +1093,7 @@ def reduce(settings: Settings, side: str, workers: int = 1, out_dir: Optional[st
                "positions": raw_pos, "positions_replaced": replaced,
                "positions_cut": {str(k): v for k, v in cut_pos.items()}, "cubes": {}}
     for cn in (1, 2):
-        res = [r for r in results if r["cn"] == cn]
-        parts = [r for r in res if r["binned"] is not None]
-        big = np.concatenate([r["binned"] for r in parts]) if parts else np.zeros((0, 2 * st["radius"], 2 * st["radius"]), np.float32)
-        big[big == 0] = np.nan
-        ang = np.concatenate([r["angles"] for r in parts]) if parts else np.zeros(0)
-        exp = np.concatenate([r["exptimes"] for r in parts]) if parts else np.zeros(0)
-        coa = np.concatenate([r["coadds"] for r in parts]) if parts else np.zeros(0)
-        write_fits(os.path.join(out_dir, f"{pre}_cube{cn}_align_cen_median_PSF.fits"), _median_or_nan(big, even=True))
-        n_col0 = int(sum(bool(np.isfinite(f[:, 0]).any()) for f in big))
-        rep = np.stack([binning.replace_interior_nans(f) for f in big]).astype(np.float32) if big.shape[0] else big
-        sel = select.measure_and_select(rep, ang, st, cn, pre=False)
-        every = select.peak_scaled(rep) if st["peak_scale"] else rep
-        head = {"RADIUS": int(st["radius"]), "XCEN": st["radius"] - 0.5, "YCEN": st["radius"] - 0.5,
-                "PXSCALE": st["pxscale"], "CHOP": "A" if cn == 1 else "B", "SIDE": side}
-        write_fits(os.path.join(out_dir, f"{pre}_cube{cn}_align_cen_bin.fits"), every,
-                   dict(head, FRAMESEL="none: KLIP-TPE selects with frametags"))
-        fits.PrimaryHDU(np.asarray(ang, dtype=np.float64)).writeto(
-            os.path.join(out_dir, f"{pre}_angles{cn}_bin.fits"), overwrite=False)
-        keep_mask = np.zeros(rep.shape[0], dtype=bool)
-        keep_mask[sel.keep] = True
-        write_frame_tags(os.path.join(out_dir, f"{pre}_frametags{cn}_bin"), ang, exp, sel.corrs, sel.noises,
-                         select.ring_noise(rep, st) if rep.shape[0] else np.zeros(0), sel.peaks, keep_mask)
-        with open(os.path.join(out_dir, f"{pre}_coadds{cn}_bin.csv"), "x") as fh:
-            fh.write("coadd\n" + "".join(f"{int(x)}\n" for x in coa))
-        fin = every[sel.keep]
-        ang_f, exp_f = ang[sel.keep], exp[sel.keep]
-        coa_f = np.delete(coa, sel.bad[sel.bad < coa.size])
-        write_fits(os.path.join(out_dir, f"{pre}_cube{cn}_align_cen_clean_bin.fits"), fin,
-                   dict(head, FRAMESEL="IDL clean thresholds"))
-        write_fits(os.path.join(out_dir, f"{pre}_cube{cn}_align_cen_clean_median_PSF.fits"), _median_or_nan(fin))
-        hdu = fits.PrimaryHDU(np.asarray(ang_f, dtype=np.float64))
-        hdu.writeto(os.path.join(out_dir, f"{pre}_angles{cn}_clean_bin.fits"), overwrite=False)
-        with open(os.path.join(out_dir, f"{pre}_angles{cn}_clean_bin.csv"), "x") as fh:
-            fh.write("frame,angle_deg,exptime_s\n")
-            for i, (a, e) in enumerate(zip(ang_f, exp_f)):
-                fh.write(f"{i},{a:.6f},{e:.6f}\n")
-        with open(os.path.join(out_dir, f"{pre}_coadds{cn}_clean_bin.csv"), "x") as fh:
-            fh.write("coadd\n" + "".join(f"{int(x)}\n" for x in coa_f))
-        summary["cubes"][cn] = {"frames_in": int(sum(r["n_in"] for r in res)),
-                                "pre_clean_bad": int(sum(len(r["bad"]) for r in res)),
-                                "binned": int(big.shape[0]), "clean_bad": sel.bad.tolist(),
-                                "final": int(fin.shape[0]), "exptime_s": float(np.sum(exp_f)),
-                                "exptime_all_s": float(np.sum(exp)),
-                                "angle_range": [float(np.min(ang_f)), float(np.max(ang_f))] if ang_f.size else None,
-                                "centers": [r["center"] for r in res],
-                                "centers_idl": [r.get("center_idl") for r in res],
-                                "centers_gauss": [r.get("center_gauss") for r in res],
-                                "center_fallbacks": int(sum(1 for r in res if r.get("center_used") not in (None, st.get("center_method", "gauss")))),
-                                "chunks_dropped": [r["chunk"] for r in res if r.get("dropped")],
-                                "frames_dropped": int(sum(r["n_in"] for r in res if r.get("dropped"))),
-                                "frames_finite_column0": n_col0}
+        summary["cubes"][cn] = write_cube_products([r for r in results if r["cn"] == cn], cn, st, out_dir, pre, side)
     summary["elapsed_s"] = round(time.time() - t0, 1)
     with open(os.path.join(out_dir, f"{pre}_summary.json"), "x") as fh:
         json.dump(summary, fh, indent=1)
