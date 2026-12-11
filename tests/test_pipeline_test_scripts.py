@@ -302,3 +302,40 @@ def test_prepare_wrapper(tmp_path):
     # a second conversion refuses to write over the products
     p = subprocess.run(args, env=env, capture_output=True, text=True, timeout=300)
     assert p.returncode != 0 and "already exist" in p.stdout
+
+
+def test_rerun_port_record_frames(tmp_path):
+    """Reduce a synthetic night, then run rerun_port_record_frames.sh on it: the record is written and every
+    product of the second run is identical to the first's; a second rerun into the same folder is refused."""
+    sys.path.insert(0, HERE)
+    from test_pipeline_synthetic import make_night
+    root = str(tmp_path / "archive")
+    make_night(root, n=120)
+    none = str(tmp_path / "none.json")
+    sets = ["obj=\"fakestar\"", "prebin=5", "background_limit=50000.0", "pre_noise_thresh_1=1.0005"]
+    for cn in (1, 2):
+        for pre in ("pre_", ""):
+            sets += [f"{pre}corr_thresh_{cn}=0.5", f"{pre}peak_thresh_{cn}=0.5"]
+            if not (pre == "pre_" and cn == 1):
+                sets.append(f"{pre}noise_thresh_{cn}=3")
+    cli = ["--nights-json", none] + [x for s in sets for x in ("--set", s)]
+    env = dict(os.environ, PYTHONPATH=os.path.join(HERE, ".."), REDUCE_NOMIC_DISPLAY_GIF="0")
+    env.pop("DISPLAY", None)
+    p = subprocess.run([sys.executable, "-m", "reduce_nomic.cli", "Fake_1", "--side", "left", "--workers", "2",
+                        "--archive", root, "--out", os.path.join(root, "Fake_1", "reduced_py"),
+                        "--work", str(tmp_path / "work0"), *cli], env=env, capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
+    dest = str(tmp_path / "rerun")
+    env2 = dict(env, PY=sys.executable, WORKERS="2", NICE="0", ARCHIVE=root, NIGHT="Fake_1", DEST=dest)
+    env2.pop("PYTHONPATH")
+    script = os.path.join(DIR, "rerun_port_record_frames.sh")
+    p = subprocess.run(["bash", script, *cli], env=env2, capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-2000:]
+    assert "every product identical" in p.stdout and "NOT IDENTICAL" not in p.stdout
+    for cn in (1, 2):
+        assert os.path.getsize(os.path.join(dest, "reduced_py", f"Fake_1_left_frames{cn}.csv")) > 0
+    rep = json.load(open([os.path.join(dest, f) for f in os.listdir(dest) if f.startswith("compare_") and f.endswith(".json")][0]))
+    assert rep["identical"] and len(rep["files"]) == 24 and all(f["identical"] for f in rep["files"])
+    assert "code" in open(os.path.join(dest, "rerun.log")).read()
+    p = subprocess.run(["bash", script, *cli], env=env2, capture_output=True, text=True, timeout=600)
+    assert p.returncode == 1 and "exists: give another DEST" in p.stdout

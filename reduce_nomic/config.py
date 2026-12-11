@@ -99,6 +99,8 @@ PORT_DEFAULTS: Dict[str, Any] = {
     "seed": 0,              # seed for the random frame draws of the center stage
     "workers": 1,
     "display": False,       # live display (window, or a PNG when no X display is available)
+    "record_frames": False,  # also write <night>_<side>_frames<n>.csv: each frame's pre-clean decision and bin
+                             # (pipeline.frame_records); no product changes
 }
 
 

@@ -9,6 +9,7 @@ work folder, never in the archive's IDL folders.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import multiprocessing as mp
 import os
@@ -775,7 +776,8 @@ def _median_or_nan(cube: np.ndarray, even: bool = False) -> np.ndarray:
     return idl.median(cube, axis=0, even=even) if even else idl.median(cube, axis=0)
 
 
-def write_cube_products(res: Sequence[Dict], cn: int, st: Dict, out_dir: str, pre: str, side: str) -> Dict:
+def write_cube_products(res: Sequence[Dict], cn: int, st: Dict, out_dir: str, pre: str, side: str,
+                        clean_bad: Optional[Sequence[int]] = None) -> Dict:
     """Assemble one chop position's chunk results into the night's binned products and write them.
 
     The last stage of ``reduce``: the chunks' binned frames are joined, their median PSF taken, interior NaNs
@@ -798,6 +800,10 @@ def write_cube_products(res: Sequence[Dict], cn: int, st: Dict, out_dir: str, pr
         File-name prefix, ``<night>_<side>``.
     side : str
         ``left`` or ``right``, written into the cubes' headers.
+    clean_bad : sequence of int, optional
+        Binned frames the IDL clean rejects, taken from another reduction of the same night with the same bins
+        (its summary's ``clean_bad``) instead of this cube's thresholds; the clean measures in the frame tags stay
+        this cube's. None (the default) runs the clean.
 
     Returns
     -------
@@ -825,6 +831,11 @@ def write_cube_products(res: Sequence[Dict], cn: int, st: Dict, out_dir: str, pr
     n_col0 = int(sum(bool(np.isfinite(f[:, 0]).any()) for f in big))
     rep = np.stack([binning.replace_interior_nans(f) for f in big]).astype(np.float32) if big.shape[0] else big
     sel = select.measure_and_select(rep, ang, st, cn, pre=False)
+    if clean_bad is not None:        # another reduction's IDL clean, by binned frame; the measures stay this cube's
+        bad = np.unique(np.asarray(clean_bad, dtype=int))
+        if bad.size and (bad[0] < 0 or bad[-1] >= rep.shape[0]):
+            raise ValueError(f"clean_bad holds binned frames outside 0..{rep.shape[0] - 1}")
+        sel = dataclasses.replace(sel, bad=bad, keep=np.setdiff1d(np.arange(rep.shape[0]), bad))
     every = select.peak_scaled(rep) if st["peak_scale"] else rep
     head = {"RADIUS": int(st["radius"]), "XCEN": st["radius"] - 0.5, "YCEN": st["radius"] - 0.5,
             "PXSCALE": st["pxscale"], "CHOP": "A" if cn == 1 else "B", "SIDE": side}
@@ -865,6 +876,98 @@ def write_cube_products(res: Sequence[Dict], cn: int, st: Dict, out_dir: str, pr
             "chunks_dropped": [r["chunk"] for r in res if r.get("dropped")],
             "frames_dropped": int(sum(r["n_in"] for r in res if r.get("dropped"))),
             "frames_finite_column0": n_col0}
+
+
+def frame_records(res: Sequence[Dict], cn: int, chunks: Sequence[Tuple[int, int]], segs: Sequence,
+                  nums: Dict[int, int], chops: Sequence[str], prebin: float) -> List[Dict]:
+    """List each frame of one chop position with the pre-clean's decision and the binned frame it went into.
+
+    Written with the setting ``record_frames`` (``write_frame_records``), so that another reduction of the same
+    night, such as pyNOMIC's frames in the Procyon_4 pipeline test, can bin exactly the frames this one bins.
+
+    Parameters
+    ----------
+    res : sequence of dict
+        ``_chunk_task``'s results for this chop position, in the order ``write_cube_products`` takes them.
+    cn : int
+        1 for chop A, 2 for chop B.
+    chunks : sequence of tuple of int
+        Each chunk's first row and the row after its last (``_blocks``).
+    segs : sequence of combine.Segment
+        The science round's segments, one per row of the chop subtraction.
+    nums : dict of int to int
+        Frame number of each position in the round's file list (``FrameState.pos`` to ``FrameState.num``).
+    chops : sequence of str
+        Chop of every row.
+    prebin : float
+        Frames per pre-bin (``st["prebin"]``).
+
+    Returns
+    -------
+    rows : list of dict
+        One per frame of this chop position, in row order: ``row`` (its row in the chop subtraction), ``chunk``,
+        ``index`` (its place among the chunk's frames of this chop position, the pre-clean's index),
+        ``frame_first`` and ``frame_last`` (the raw frame numbers it coadds), ``inum`` (IDL INUM), ``coadd``,
+        ``angle`` (degrees), ``exptime`` (seconds), ``kept`` (1 when the pre-clean keeps it), ``bin`` (its
+        binned frame's index in the chop position's products, -1 when not kept), and the pre-clean's ``corr``,
+        ``noise`` and ``peak`` (NaN where a chunk's frames were dropped).
+
+    Raises
+    ------
+    RuntimeError
+        When a result's frame count or bin count disagrees with its chunk's rows.
+    """
+    which = "CHOP_A" if cn == 1 else "CHOP_B"
+    n = max(int(round(prebin)), 1)
+    out: List[Dict] = []
+    offset = 0
+    for r in res:
+        lo, hi = chunks[r["chunk"]]
+        rows = lo + np.nonzero(np.asarray(chops[lo:hi]) == which)[0]
+        if int(r["n_in"]) != rows.size:
+            raise RuntimeError(f"chunk {r['chunk']}, chop {cn}: {r['n_in']} frames in its result, {rows.size} rows")
+        bad = {int(i) for i in r["bad"]}
+        kept = [i for i in range(rows.size) if i not in bad] if r["binned"] is not None else []
+        nb = 0 if r["binned"] is None else int(r["binned"].shape[0])
+        if nb != -(-len(kept) // n):
+            raise RuntimeError(f"chunk {r['chunk']}, chop {cn}: {nb} binned frames for {len(kept)} kept frames")
+        where = {i: offset + k // n for k, i in enumerate(kept)}
+        for i, row in enumerate(rows):
+            sg = segs[int(row)]
+            fr = [int(nums[p]) for p in sg.positions]
+            meas = {k: (float(r[k + "s"][i]) if len(r[k + "s"]) == rows.size else float("nan"))
+                    for k in ("corr", "noise", "peak")}
+            out.append({"row": int(row), "chunk": int(r["chunk"]), "index": i, "frame_first": min(fr),
+                        "frame_last": max(fr), "inum": str(sg.inum), "coadd": int(sg.coadd), "angle": float(sg.angle),
+                        "exptime": float(sg.eff_expt), "kept": int(i in where), "bin": where.get(i, -1), **meas})
+        offset += nb
+    return out
+
+
+FRAME_RECORD_COLUMNS = ["row", "chunk", "index", "frame_first", "frame_last", "inum", "coadd", "angle", "exptime",
+                        "kept", "bin", "corr", "noise", "peak"]
+
+
+def write_frame_records(path: str, rows: Sequence[Dict]) -> None:
+    """Write ``frame_records``' rows as a CSV file, refusing to replace one.
+
+    Parameters
+    ----------
+    path : str
+        The file, ``<night>_<side>_frames<n>.csv``.
+    rows : sequence of dict
+        ``frame_records``' rows.
+
+    Returns
+    -------
+    path : file
+        A header line of ``FRAME_RECORD_COLUMNS`` and one line per frame; angles, exposures and measures at full
+        precision (``repr``).
+    """
+    with open(path, "x") as fh:
+        fh.write(",".join(FRAME_RECORD_COLUMNS) + "\n")
+        for r in rows:
+            fh.write(",".join(repr(r[k]) if isinstance(r[k], float) else str(r[k]) for k in FRAME_RECORD_COLUMNS) + "\n")
 
 
 def planned_outputs(pre: str) -> List[str]:
@@ -954,7 +1057,10 @@ def reduce(settings: Settings, side: str, workers: int = 1, out_dir: Optional[st
       and ``.csv`` (angles and summed exposure times), ``<night>_<side>_coadds<n>_clean_bin.csv``,
       ``<night>_<side>_cube<n>_align_cen_clean_median_PSF.fits``;
     * ``<night>_<side>_cube<n>_align_cen_median_PSF.fits`` (before replacement and clean) and
-      ``<night>_<side>_badmap.fits``.
+      ``<night>_<side>_badmap.fits``;
+    * with the setting ``record_frames``, after every product: ``<night>_<side>_frames<n>.csv``, each frame's
+      raw frame numbers, pre-clean decision and bin (``frame_records``), so that another reduction of the same
+      night can bin the same frames; it is not a product (``planned_outputs``) and changes none.
     """
     st = dict(settings.values)
     st["side"] = side
@@ -1097,6 +1203,12 @@ def reduce(settings: Settings, side: str, workers: int = 1, out_dir: Optional[st
     summary["elapsed_s"] = round(time.time() - t0, 1)
     with open(os.path.join(out_dir, f"{pre}_summary.json"), "x") as fh:
         json.dump(summary, fh, indent=1)
+    if st.get("record_frames"):
+        nums = {s.pos: s.num for s in rounds[0]["states"]}
+        for cn in (1, 2):
+            recs = frame_records([r for r in results if r["cn"] == cn], cn, chunks, segs, nums, chops, st["prebin"])
+            write_frame_records(os.path.join(out_dir, f"{pre}_frames{cn}.csv"), recs)
+        log(f"frame records: {pre}_frames1.csv and {pre}_frames2.csv (each frame's pre-clean decision and bin)")
     log(f"done in {summary['elapsed_s']} s: " + ", ".join(
         f"cube{cn} {v['binned']} binned frames with frame tags (the IDL clean would keep {v['final']})"
         for cn, v in summary["cubes"].items()))

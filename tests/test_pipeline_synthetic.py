@@ -164,3 +164,49 @@ def test_display_changes_no_product(tmp_path, monkeypatch):
             assert a.shape == b.shape and np.array_equal(a, b, equal_nan=True), name
     for f in glob.glob(os.path.join(outs[False], "*.csv")):
         assert open(f).read() == open(os.path.join(outs[True], os.path.basename(f))).read(), f
+
+
+def test_record_frames_changes_no_product(tmp_path):
+    """Check that the frame record changes no product and agrees with the bins: counts, angles and exposures."""
+    import csv
+    import hashlib
+    from reduce_nomic.angles import mean_angle
+    from reduce_nomic.pipeline import planned_outputs
+    root = str(tmp_path / "archive")
+    make_night(root, n=240)
+    outs = {}
+    for rec in (False, True):
+        over = {"archive": root, "obj": "fakestar", "prebin": 5, "background_limit": 50000.0, "record_frames": rec}
+        for cn in (1, 2):
+            for pre in ("pre_", ""):
+                over.update({f"{pre}corr_thresh_{cn}": 0.5, f"{pre}noise_thresh_{cn}": 3, f"{pre}peak_thresh_{cn}": 0.5})
+        over["pre_noise_thresh_1"] = 1.0005        # a tight pre-clean noise cut, so that some frames are rejected
+        st = load_settings("Fake_1", nights_json=str(tmp_path / "none.json"), overrides=over)
+        outs[rec] = str(tmp_path / f"out_record_{rec}")
+        reduce(st, "left", workers=2, out_dir=outs[rec])
+    for name in planned_outputs("Fake_1_left"):
+        a, b = (os.path.join(outs[k], name) for k in (False, True))
+        if name.endswith("summary.json"):
+            sa, sb = json.load(open(a)), json.load(open(b))
+            sa.pop("elapsed_s"), sb.pop("elapsed_s")
+            assert sa == sb
+        else:
+            assert hashlib.sha256(open(a, "rb").read()).digest() == hashlib.sha256(open(b, "rb").read()).digest(), name
+    assert not os.path.exists(os.path.join(outs[False], "Fake_1_left_frames1.csv"))
+    summary = json.load(open(os.path.join(outs[True], "Fake_1_left_summary.json")))
+    for cn in (1, 2):
+        rows = list(csv.DictReader(open(os.path.join(outs[True], f"Fake_1_left_frames{cn}.csv"))))
+        v = summary["cubes"][str(cn)]
+        assert len(rows) == v["frames_in"]
+        kept = [r for r in rows if r["kept"] == "1"]
+        assert len(kept) == v["frames_in"] - v["pre_clean_bad"] and (cn == 2 or v["pre_clean_bad"] > 0)
+        assert all(int(r["frame_first"]) <= int(r["frame_last"]) for r in rows)
+        assert [int(r["row"]) for r in rows] == sorted(int(r["row"]) for r in rows)
+        bins = sorted({int(r["bin"]) for r in kept})
+        assert bins == list(range(v["binned"])) and all(r["bin"] == "-1" for r in rows if r["kept"] == "0")
+        ang = fits.getdata(os.path.join(outs[True], f"Fake_1_left_angles{cn}_bin.fits"))
+        tags = list(csv.DictReader(open(os.path.join(outs[True], f"Fake_1_left_frametags{cn}_bin.csv"))))
+        for b in bins:
+            grp = [r for r in kept if int(r["bin"]) == b]
+            assert abs(mean_angle([float(r["angle"]) for r in grp]) - ang[b]) < 1e-9
+            assert abs(sum(float(r["exptime"]) for r in grp) - float(tags[b]["exptime_s"])) < 1e-9
