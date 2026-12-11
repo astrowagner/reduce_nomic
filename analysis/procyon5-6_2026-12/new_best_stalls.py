@@ -16,8 +16,9 @@ stdout
     For each annulus and period: its new bests (trials whose score tops every earlier one in the annulus, the
     seed included, a re-run after a resume not), the minutes from each to the next score (median, maximum and
     sum, a gap holding a resume left out) and the median gap between scores; each new best of the last annulus
-    with its time and phase; and, from the lane records, the CPU workers' busy fraction and the cards' busy and
-    dry fractions, span-weighted, a record holding a resume left out.
+    with its time and phase, and for one run again after a resume the minutes from the re-run's score to the next;
+    and, from the lane records, the CPU workers' busy fraction and the cards' busy and dry fractions,
+    span-weighted, a record holding a resume left out.
 """
 import argparse
 import json
@@ -145,8 +146,10 @@ def new_bests(d, resumes, labels, tz):
     bests : pandas.DataFrame
         One row per new best: ``ann`` (counted from 1), ``eval`` (counted from 1, as the log counts them),
         ``phase``, ``score``, ``at`` (the score's clock time), ``period``, ``gap_min`` (minutes to the next score,
-        NaN for the last) and ``holds_resume`` (whether that gap holds a resume); ``med_gap_s`` is the annulus'
-        median gap between scores in seconds, gaps holding a resume left out.
+        NaN for the last), ``holds_resume`` (whether that gap holds a resume), and for a new best run again after a
+        resume (a second record of its index), ``rerun_at`` and ``rerun_gap_min``, the re-run's score time and the
+        minutes from it to the next score (empty and NaN otherwise); ``med_gap_s`` is the annulus' median gap
+        between scores in seconds, gaps holding a resume left out.
     """
     out = []
     for a, s in d.groupby("ann"):
@@ -157,14 +160,22 @@ def new_bests(d, resumes, labels, tz):
         gaps = np.diff(ts)
         keep = np.array([not holds_resume(lo, hi, resumes) for lo, hi in zip(ts[:-1], ts[1:])], dtype=bool)
         med = float(np.median(gaps[keep])) if keep.any() else np.nan
+        clock = lambda t: pd.Timestamp(t, unit="s", tz="UTC").tz_convert(tz).strftime("%m-%d %H:%M")
         for _, r in nb.iterrows():
             later = ts[ts > r.ts]
             nxt = later[0] if len(later) else np.nan
-            out.append(dict(ann=int(a) + 1, eval=int(r["index"]) + 1, phase=r.phase, score=r.score,
-                            at=pd.Timestamp(r.ts, unit="s", tz="UTC").tz_convert(tz).strftime("%m-%d %H:%M"),
+            again = s[(s["index"] == r["index"]) & (s.t0 > r.t0)]
+            rerun_at, rerun_gap = "", np.nan
+            if len(again):
+                t_again = again.ts.min()
+                after = ts[ts > t_again]
+                rerun_at = clock(t_again)
+                rerun_gap = (after[0] - t_again) / 60.0 if len(after) else np.nan
+            out.append(dict(ann=int(a) + 1, eval=int(r["index"]) + 1, phase=r.phase, score=r.score, at=clock(r.ts),
                             period=period_of(r.ts, resumes, labels),
                             gap_min=(nxt - r.ts) / 60.0 if np.isfinite(nxt) else np.nan,
-                            holds_resume=bool(np.isfinite(nxt) and holds_resume(r.ts, nxt, resumes)), med_gap_s=med))
+                            holds_resume=bool(np.isfinite(nxt) and holds_resume(r.ts, nxt, resumes)),
+                            rerun_at=rerun_at, rerun_gap_min=rerun_gap, med_gap_s=med))
     return pd.DataFrame(out)
 
 
@@ -204,8 +215,8 @@ def main(argv=None):
               f"(median gap between scores {g.med_gap_s.iloc[0]:.1f} s)")
     last = nb.ann.max()
     print(f"\nannulus {last}'s new bests:")
-    print(nb[nb.ann == last][["eval", "phase", "score", "at", "period", "gap_min", "holds_resume"]]
-          .to_string(index=False, float_format=lambda v: f"{v:.2f}"))
+    print(nb[nb.ann == last][["eval", "phase", "score", "at", "period", "gap_min", "holds_resume", "rerun_at",
+                               "rerun_gap_min"]].to_string(index=False, float_format=lambda v: f"{v:.2f}", na_rep="-"))
     lanes["period"] = [period_of(t, resumes, labels) for t in lanes.t_start]
     lanes = lanes[[not holds_resume(lo, hi, resumes) for lo, hi in zip(lanes.t_start, lanes.t_end)]]
     cards = sorted(c[:-5] for c in lanes.columns if c.startswith("card") and c.endswith("_busy"))
