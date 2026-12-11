@@ -138,6 +138,8 @@ else
             bash "${HERE:?}/build_inputs_pipeline_test.sh" "${SET:?}" 2>&1 | tee -a "${WLOG:?}"; then
         say "the input build failed: stopping"; exit 1
     fi
+    [ -e "${SETDIR:?}/manifest.json" ] && [ -e "${KDIR:?}/run_${TAG:?}.sh" ] && [ -e "${KDIR:?}/run_${TAG:?}_smoke.sh" ] \
+        || { say "the build wrote no complete input set (a cube with too few frames?): stopping"; exit 1; }
 fi
 
 # ---- 3. the check

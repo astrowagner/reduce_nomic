@@ -271,6 +271,12 @@ def test_waiter_refusals(tmp_path):
     p = waiter(archive, kt, out, "reduce_nomic")
     assert p.returncode == 1 and "ended without final_results.json" in p.stdout
     assert not os.path.exists(os.path.join(archive, RN, "klip_tpe", "smoke_pipeline_test"))
+    # products too few to build a set: the build fails, writes nothing, and the script stops before any wait
+    archive2 = str(tmp_path / "NOMIC2")
+    write_products(archive2, RN, n=4)
+    fake_run_to_wait_for(archive2)
+    p = waiter(archive2, kt, out, "reduce_nomic")
+    assert p.returncode == 1 and "the input build failed: stopping" in p.stdout and "4. waiting" not in p.stdout
     # an unknown set prints the usage
     p = subprocess.run(["bash", os.path.join(DIR, "start_pipeline_test.sh"), "other"], capture_output=True, text=True)
     assert p.returncode == 2 and "usage: bash start_pipeline_test.sh pynomic" in p.stdout

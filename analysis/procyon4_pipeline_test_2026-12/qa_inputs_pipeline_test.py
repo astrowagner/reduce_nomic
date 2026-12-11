@@ -26,7 +26,8 @@ SET_DIR is an input set, <ARCHIVE>/<FOLDER>/klip_tpe/inputs_<TAG>/ (tools/klip_t
 Returns
 -------
 <PREFIX>_<YYYYmmdd_HHMMSS>.txt and .json : file
-    The report, and every number and gate in it [--out].
+    The report, and every number and gate in it [--out]; ``_2``, ``_3`` and so on follow the time when an earlier
+    report has the name.
 stdout
     The report.
 exit status
@@ -273,9 +274,13 @@ def main(argv=None):
     if a.out:
         stamp = time.strftime("%Y%m%d_%H%M%S")
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-        with open(f"{a.out}_{stamp}.txt", "x") as fh:
+        base, k = f"{a.out}_{stamp}", 1
+        while os.path.exists(base + ".txt") or os.path.exists(base + ".json"):    # never over an earlier report
+            k += 1
+            base = f"{a.out}_{stamp}_{k}"
+        with open(base + ".txt", "x") as fh:
             fh.write(text + "\n")
-        with open(f"{a.out}_{stamp}.json", "x") as fh:
+        with open(base + ".json", "x") as fh:
             json.dump(report, fh, indent=1, default=float)
     return 0 if not failed else 1
 
