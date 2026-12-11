@@ -339,3 +339,81 @@ def test_rerun_port_record_frames(tmp_path):
     assert "code" in open(os.path.join(dest, "rerun.log")).read()
     p = subprocess.run(["bash", script, *cli], env=env2, capture_output=True, text=True, timeout=600)
     assert p.returncode == 1 and "exists: give another DEST" in p.stdout
+
+
+SF = "Procyon_20211220_pyNOMIC_sameframes"
+
+
+def test_sameframes_gates(tmp_path):
+    """The same-frames set stops without the port's second reduction, when it failed or differs, or lacks its
+    record; it waits while that reduction runs; with the products made, it runs on Alice like the others."""
+    import threading
+    archive = str(tmp_path / "NOMIC")
+    write_products(archive, RN)
+    kt = stub_kt(str(tmp_path))
+    out = str(tmp_path / "out")
+    fake_run_to_wait_for(archive)
+    rerun = os.path.join(out, "port_rerun_de3202c")
+    p = waiter(archive, kt, out, "pynomic_sameframes")
+    assert p.returncode == 1 and "run rerun_port_record_frames.sh first" in p.stdout
+    os.makedirs(rerun)
+    with open(os.path.join(rerun, "rerun.log"), "w") as fh:
+        fh.write("10:00:00 left_round0 chop states: 200/156,969 frames\nTraceback (most recent call last):\n")
+    p = waiter(archive, kt, out, "pynomic_sameframes")
+    assert p.returncode == 1 and "second reduction failed" in p.stdout
+    with open(os.path.join(rerun, "rerun.log"), "w") as fh:
+        fh.write("10:00:00 left split, align, center, pre-clean: 500/77,607 frames\n")
+
+    def finish_later():
+        """Write a comparison that found a difference, after the script has looked a few times."""
+        time.sleep(3)
+        with open(os.path.join(rerun, "compare_20261211_110000.json"), "w") as fh:
+            json.dump({"identical": False}, fh)
+    th = threading.Thread(target=finish_later)
+    th.start()
+    t0 = time.time()
+    p = waiter(archive, kt, out, "pynomic_sameframes")
+    th.join()
+    assert p.returncode == 1 and "products differ from the Nov 21 ones" in p.stdout and time.time() - t0 > 2.5
+    assert "the second reduction is going: 10:00:00 left split" in p.stdout
+    with open(os.path.join(rerun, "compare_20261211_120000.json"), "w") as fh:
+        json.dump({"identical": True}, fh)
+    p = waiter(archive, kt, out, "pynomic_sameframes")
+    assert p.returncode == 1 and "no frame record" in p.stdout
+    # with the products made: build, check against the port's set, wait, smoke test and run on Alice
+    assert build(archive, "reduce_nomic").returncode == 0
+    write_products(archive, SF, dang=0.01)
+    with open(os.path.join(archive, SF, "reduced_py", f"{SF}_left_summary.json"), "w") as fh:
+        fh.write("{}")
+    p = waiter(archive, kt, out, "pynomic_sameframes")
+    assert p.returncode == 0, p.stdout + p.stderr
+    k = os.path.join(archive, SF, "klip_tpe")
+    assert args_of(os.path.join(k, "run_pipeline_test", "args"))[-4:] == ["--gpu-device", ALICE, "--batch", "auto"]
+    log = open(os.path.join(out, "start_pipeline_test_pynomic_sameframes.log")).read()
+    assert "made before" in log and "compared with the other set" in log
+
+
+def test_sameframes_converts_after_rerun(tmp_path):
+    """After a finished, identical second reduction the same-frames set converts with its record (here into
+    frames too small for the 660 px cut, so the build that follows fails, as it should)."""
+    sys.path.insert(0, HERE)
+    from test_pynomic_to_port_products import SETS, make_pynomic, make_record
+    archive = str(tmp_path / "NOMIC")
+    os.makedirs(archive)
+    kt = stub_kt(str(tmp_path))
+    out = str(tmp_path / "out")
+    fake_run_to_wait_for(archive)
+    root = str(tmp_path / "Fake_pyNOMIC_test")
+    make_pynomic(root)
+    rerun = os.path.join(out, "port_rerun_de3202c")
+    make_record(os.path.join(rerun, "reduced_py"), "Procyon_20211220_left")
+    with open(os.path.join(rerun, "compare_20261211_120000.json"), "w") as fh:
+        json.dump({"identical": True}, fh)
+    open(os.path.join(rerun, "rerun.log"), "w").close()
+    conv = " ".join(["--port-pre", "Procyon_20211220_left", "--min-matched", "0.9"] + [x for s in SETS for x in ("--set", s)])
+    p = waiter(archive, kt, out, "pynomic_sameframes", PYNOMIC_DIR=root, SETTINGS_NIGHT="Fake_1", CONVERT_ARGS=conv,
+               CONVERT_WORKERS="2", NICE="0")
+    assert p.returncode == 1 and "the input build failed" in p.stdout, p.stdout + p.stderr
+    s = json.load(open(os.path.join(archive, SF, "reduced_py", f"{SF}_left_summary.json")))
+    assert s["same_frames"]["match_key"] == "frame_first" and s["same_frames"]["same_frames_as"] == os.path.join(rerun, "reduced_py")
+    assert "every product identical; converting" in p.stdout

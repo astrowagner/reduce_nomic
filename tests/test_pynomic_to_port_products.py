@@ -130,3 +130,112 @@ def test_convert_synthetic(tmp_path):
         assert all(abs(c[0] - 63.5) < 0.05 and abs(c[1] - 63.5) < 0.05 for c in v["centers"])  # measured, not applied
     with pytest.raises(SystemExit, match="already exist"):
         mod.main(args)
+
+
+def make_record(root, pre, n=60, per_chunk=10, per_bin=4):
+    """Write a port frame record and summary that cover make_pynomic's frames, as rerun_port_record_frames.sh would.
+
+    Parameters
+    ----------
+    root : str
+        Folder to create, the port reduction's reduced_py.
+    pre : str
+        The products' prefix, <night>_<side>.
+    n : int, default 60
+        make_pynomic's frame count: frame 1000 + 2 i, chop B for even i, chop A for odd i.
+    per_chunk : int, default 10
+        Frames of one chop position per port chunk.
+    per_bin : int, default 4
+        Kept frames per bin.
+
+    Returns
+    -------
+    expect : dict of int to list of list of int
+        For each chop position, each bin's frame numbers that pyNOMIC has, in order.
+    """
+    os.makedirs(root)
+    reject = {1: {3, 14, 25}, 2: {0, 21}}
+    clean_bad = {1: [1], 2: []}
+    expect, binned = {}, {}
+    for cn in (1, 2):
+        nums = [1000 + 2 * i for i in range(n) if (i % 2 == 1) == (cn == 1)]
+        rows, b, expect[cn] = [], -1, []
+        extra = [5000] if cn == 1 else [6000]            # a frame pyNOMIC lacks: rejected in A, kept in B
+        allnums = nums[:12] + extra + nums[12:]
+        for pos, num in enumerate(allnums):
+            c, i = divmod(pos, per_chunk)
+            kept = int(not (pos in reject[cn] or num == 5000))
+            rows.append({"row": 2 * pos + (cn == 2), "chunk": c, "index": i, "frame_first": num, "frame_last": num + 1,
+                         "inum": f"{num + 2:06d}", "kept": kept})
+        for c in sorted({r["chunk"] for r in rows}):
+            k = 0
+            for r in rows:
+                if r["chunk"] == c and r["kept"]:
+                    if k % per_bin == 0:
+                        b += 1
+                        expect[cn].append([])
+                    r["bin"] = b
+                    if r["frame_first"] != 6000:
+                        expect[cn][-1].append(r["frame_first"])
+                    k += 1
+        binned[cn] = b + 1
+        with open(os.path.join(root, f"{pre}_frames{cn}.csv"), "w") as fh:
+            fh.write("row,chunk,index,frame_first,frame_last,inum,coadd,angle,exptime,kept,bin,corr,noise,peak\n")
+            for r in rows:
+                fh.write(f"{r['row']},{r['chunk']},{r['index']},{r['frame_first']},{r['frame_last']},{r['inum']},2,0.0,"
+                         f"0.16,{r['kept']},{r.get('bin', -1)},1.0,1.0,1.0\n")
+    with open(os.path.join(root, f"{pre}_summary.json"), "w") as fh:
+        json.dump({"cubes": {str(cn): {"binned": binned[cn], "clean_bad": clean_bad[cn]} for cn in (1, 2)}}, fh)
+    return expect
+
+
+def test_same_frames_as_port(tmp_path):
+    mod = load_module()
+    from reduce_nomic import binning
+    from reduce_nomic.angles import mean_angle
+    root = str(tmp_path / "Fake_pyNOMIC_test")
+    angles = make_pynomic(root)
+    port = str(tmp_path / "port" / "reduced_py")
+    expect = make_record(port, "Fake_1_left")
+    archive = str(tmp_path / "NOMIC")
+    os.makedirs(archive)
+    args = [root, archive, "Fake_same", "--settings-night", "Fake_1", "--workers", "2", "--commit", "test",
+            "--same-frames-as", port, "--min-matched", "0.9"]
+    for s in SETS:
+        args += ["--set", s]
+    assert mod.main(args) == 0
+    red = os.path.join(archive, "Fake_same", "reduced_py")
+    summ = json.load(open(os.path.join(red, "Fake_same_left_summary.json")))
+    sf = summ["same_frames"]
+    assert sf["match_key"] == "frame_first" and sf["match_counts"]["frame_first"] == 60
+    assert sf["match_counts"]["inum"] < 60
+    num_angle = {1000 + 2 * i: angles[i] for i in range(60)}
+    for cn in (1, 2):
+        v, st = summ["cubes"][str(cn)], sf["cubes"][str(cn)]
+        assert st["bins"] == v["binned"] == len(expect[cn])
+        assert v["clean_bad"] == ([1] if cn == 1 else []) and v["final"] == v["binned"] - (cn == 1)
+        assert st["unmatched_kept"] == ([] if cn == 1 else [6000])
+        assert st["pynomic_frames_not_in_record"] == 0
+        assert v["pre_clean_bad"] == (4 if cn == 1 else 3)    # rejected rows, and the kept frame pyNOMIC lacks
+        ang = fits.getdata(os.path.join(red, f"Fake_same_left_angles{cn}_bin.fits"))
+        for b, nums in enumerate(expect[cn]):
+            assert abs(ang[b] - mean_angle([num_angle[k] for k in nums])) < 1e-9
+        every = fits.getdata(os.path.join(red, f"Fake_same_left_cube{cn}_align_cen_bin.fits"))
+        clean = fits.getdata(os.path.join(red, f"Fake_same_left_cube{cn}_align_cen_clean_bin.fits"))
+        keep = [b for b in range(every.shape[0]) if not (cn == 1 and b == 1)]
+        assert np.array_equal(every[keep], clean, equal_nan=True)
+    # one bin's frame, as the port bins: the IDL median of its placed, peak-scaled frames
+    st = {"radius": 64, "pre_peak_scale": 1, "prebin": 5, "prebin_type": "median"}
+    meta = mod.read_meta(root)
+    rec = mod.read_frame_record(os.path.join(port, "Fake_1_left_frames1.csv"))
+    key, where, _ = mod.match_frames({1: rec, 2: mod.read_frame_record(os.path.join(port, "Fake_1_left_frames2.csv"))},
+                                     meta["frames"], meta["chops"])
+    tasks, _ = mod.same_frame_tasks(rec, 1, where[1], meta, st, 4, 2, 0.9)
+    res = mod.same_frames_chunk(tasks[0])
+    files = [os.path.join(root, "aligned_cubic", f"aligned_n_230101_{k:06d}.fits") for k in expect[1][0]]
+    cube = np.full((len(files), 128, 128), np.nan, np.float32)
+    for j, f in enumerate(files):
+        cube[j, 4:124, 2:126] = fits.getdata(f)
+    cube /= np.nanmax(cube, axis=(1, 2))[:, None, None]
+    assert res["bins"][0] == 0 and np.array_equal(res["binned"][0], binning.median_rows(cube, np.arange(len(files))).astype(np.float32),
+                                                  equal_nan=True)

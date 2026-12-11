@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
 # Start one run of the Procyon_4 pipeline test once the 5 + 6 joint run has finished; one terminal for each run.
 #
-# usage: bash start_pipeline_test.sh pynomic        (Vivek's pyNOMIC frames, on Alice)
-#        bash start_pipeline_test.sh reduce_nomic   (the port's frames, on Kim)
+# usage: bash start_pipeline_test.sh pynomic_sameframes   (Vivek's frames, binned as the port bins ours, on Alice)
+#        bash start_pipeline_test.sh reduce_nomic         (the port's frames, on Kim)
+#        bash start_pipeline_test.sh pynomic              (Vivek's frames through our pre-clean; set aside 10:33 MST)
 #
 # Kevin, 2026-12-11 08:08 MST: "After this run is done, Vivek and I want to run a test. His pre-processed pyNOMIC
 # reduction is in /mnt/RAID64TB/NOMIC/Procyon_4_pyNOMIC_test. I want to run the same KLIP-TPE optimization setup on
 # those frames, and on our reduce_nomic_py version of Procyon_4. Please set that up to run once this final grid on 5
 # and 6 is done." His choices: pyNOMIC's frames go through the port's steps after centering; the 5 + 6 set-up
 # (build_inputs_pipeline_test.sh); both runs at once, a card each and half the CPU each (46 worker threads and the
-# card's lane, where the 5 + 6 run has 92 and both cards' lanes).
+# card's lane, where the 5 + 6 run has 92 and both cards' lanes). At 10:33 MST: "I want the pre-clean to reject
+# the same frames for each if possible", and pyNOMIC's PSF template from the same bins as ours: the set
+# pynomic_sameframes bins pyNOMIC's frames with the frame record of a second port reduction of Procyon_4
+# (rerun_port_record_frames.sh), its pre-clean decisions, its bins and its IDL clean.
 #
 # Steps, each skipped when what it makes is there already:
 #   1. pynomic only, right away: convert pyNOMIC's frames into port products at low priority
-#      (prepare_pynomic_products.sh), Procyon_20211220_pyNOMIC/reduced_py/.
+#      (prepare_pynomic_products.sh), Procyon_20211220_pyNOMIC/reduced_py/. pynomic_sameframes: wait until the
+#      port's second reduction (PORT_RERUN) has finished and found every product identical to the Nov 21 ones,
+#      stopping if it failed, then convert with --same-frames-as into Procyon_20211220_pyNOMIC_sameframes/.
 #   2. Build the input set, <FOLDER>/klip_tpe/inputs_pipeline_test/ with run_, run_..._smoke and resume_ scripts
 #      (build_inputs_pipeline_test.sh).
 #   3. Check it (qa_inputs_pipeline_test.py), against the other set when that one is built; stop on a failed gate.
@@ -25,8 +31,9 @@
 #
 # Parameters
 # ----------
-# pynomic | reduce_nomic : str
-#     The input set: Procyon_20211220_pyNOMIC on Alice, or Procyon_20211220 on Kim.
+# pynomic_sameframes | reduce_nomic | pynomic : str
+#     The input set: Procyon_20211220_pyNOMIC_sameframes or Procyon_20211220_pyNOMIC on Alice, or Procyon_20211220
+#     on Kim.
 # KT : environment variable, path, default /home/wagner/venvs/klip-tpe-f3e28b9/bin/klip-tpe
 #     klip-tpe of the virtual environment the runs use (f3e28b9, as the 5 + 6 run).
 # PY_PORT : environment variable, path, default /home/wagner/venvs/reduce_nomic/bin/python
@@ -47,6 +54,10 @@
 #     The run to wait for.
 # OUT : environment variable, path, default $ARCHIVE/_analysis/procyon4_pipeline_test_2026-12
 #     Folder of this script's log, the conversion's log and the check's reports.
+# PORT_RERUN : environment variable, path, default $OUT/port_rerun_de3202c
+#     The port's second reduction with the frame record (rerun_port_record_frames.sh) [pynomic_sameframes].
+# CONVERT_ARGS : environment variable, str, default empty
+#     More converter arguments (tests give --set KEY=JSON) [pynomic_sameframes].
 #
 # Returns
 # -------
@@ -57,6 +68,8 @@
 #     The input set and its scripts [step 2, when they were not there].
 # $ARCHIVE/Procyon_20211220_pyNOMIC/reduced_py/ : folder
 #     The pyNOMIC frames' port products [pynomic, step 1].
+# $ARCHIVE/Procyon_20211220_pyNOMIC_sameframes/reduced_py/ and $OUT/sameframes/prepare_pynomic_products.log : folder, file
+#     The pyNOMIC frames binned as the port's [pynomic_sameframes, step 1].
 # $OUT/start_pipeline_test_<set>.log, $OUT/qa_inputs_<set>_<time>.txt and .json : files
 #     This script's steps, the build's output, and the check's reports.
 # exit status
@@ -67,7 +80,10 @@ SET="${1:-}"
 case "${SET}" in
     pynomic)      FOLDER=Procyon_20211220_pyNOMIC; OTHER=Procyon_20211220; CARD=Alice
                   GPU="${GPU:-GPU-eb5590c8-23aa-43e8-d3ca-1225db70ca0e}" ;;
-    reduce_nomic) FOLDER=Procyon_20211220; OTHER=Procyon_20211220_pyNOMIC; CARD=Kim
+    pynomic_sameframes)
+                  FOLDER=Procyon_20211220_pyNOMIC_sameframes; OTHER=Procyon_20211220; CARD=Alice
+                  GPU="${GPU:-GPU-eb5590c8-23aa-43e8-d3ca-1225db70ca0e}" ;;
+    reduce_nomic) FOLDER=Procyon_20211220; OTHER=Procyon_20211220_pyNOMIC_sameframes; CARD=Kim
                   GPU="${GPU:-GPU-0024ebca-d392-ec00-f29a-95dfb4f26e6a}" ;;
     *) awk 'NR > 1 && /^#/ {sub(/^# ?/, ""); print; next} NR > 1 {exit}' "$0"; exit 2 ;;
 esac
@@ -78,6 +94,7 @@ WORKERS="${WORKERS:-46}"
 POLL="${POLL:-60}"
 WAIT_FOR="${WAIT_FOR:-${ARCHIVE}/Procyon_20220115-20220116/klip_tpe/run_adi6B}"
 OUT="${OUT:-${ARCHIVE}/_analysis/procyon4_pipeline_test_2026-12}"
+PORT_RERUN="${PORT_RERUN:-${OUT}/port_rerun_de3202c}"
 TAG=pipeline_test
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:?}")" && pwd)"
 KDIR="${ARCHIVE:?}/${FOLDER:?}/klip_tpe"
@@ -121,6 +138,50 @@ if [ "${SET}" = pynomic ]; then
         if ! PY="${PY_PORT:?}" WORKERS="${CONVERT_WORKERS:-8}" NICE="${NICE:-10}" ARCHIVE="${ARCHIVE:?}" LOG_DIR="${OUT:?}" \
                 bash "${HERE:?}/prepare_pynomic_products.sh"; then
             say "the conversion failed (${OUT}/prepare_pynomic_products.log): stopping"; exit 1
+        fi
+        [ -e "${SUMMARY:?}" ] || { say "the conversion wrote no ${SUMMARY}: stopping"; exit 1; }
+    fi
+fi
+
+if [ "${SET}" = pynomic_sameframes ]; then
+    SUMMARY="${ARCHIVE:?}/${FOLDER:?}/reduced_py/${FOLDER:?}_left_summary.json"
+    if [ -e "${SUMMARY:?}" ]; then
+        say "1. pyNOMIC's frames binned as the port's, made before (${SUMMARY})"
+    else
+        [ -d "${PORT_RERUN:?}" ] \
+            || { say "no ${PORT_RERUN}: run rerun_port_record_frames.sh first (or set PORT_RERUN)"; exit 1; }
+        say "1. waiting for the port's second reduction to finish and compare (${PORT_RERUN}), a look every ${POLL} s"
+        looks=0
+        while :; do
+            reports=("${PORT_RERUN:?}"/compare_*.json)
+            [ ! -e "${reports[0]}" ] || break
+            if grep -q -e "Traceback" -e "KeyboardInterrupt" -e "the products differ" -e "wrote no" \
+                    "${PORT_RERUN:?}/rerun.log" 2> /dev/null; then
+                say "the port's second reduction failed (${PORT_RERUN}/rerun.log): stopping"; exit 1
+            fi
+            if [ $((looks % 10)) -eq 0 ]; then
+                last="$(tail -n 1 "${PORT_RERUN:?}/rerun.log" 2> /dev/null | cut -c1-160 || true)"
+                say "   the second reduction is going: ${last:-no log yet}"
+            fi
+            looks=$((looks + 1))
+            sleep "${POLL:?}"
+        done
+        n_rep="${#reports[@]}"
+        if ! "${PY_PORT:?}" -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1]))["identical"] else 1)' \
+                "${reports[$((n_rep - 1))]}"; then
+            say "the second reduction's products differ from the Nov 21 ones (${reports[$((n_rep - 1))]}): stopping"; exit 1
+        fi
+        for cn in 1 2; do
+            [ -s "${PORT_RERUN:?}/reduced_py/Procyon_20211220_left_frames${cn:?}.csv" ] \
+                || { say "no frame record ${PORT_RERUN}/reduced_py/Procyon_20211220_left_frames${cn}.csv: stopping"; exit 1; }
+        done
+        say "   every product identical; converting pyNOMIC's frames in the port's bins (${CONVERT_WORKERS:-8} processes at nice ${NICE:-10}; log ${OUT}/sameframes/prepare_pynomic_products.log)"
+        read -r -a convert_args <<< "${CONVERT_ARGS:-}"
+        if ! PY="${PY_PORT:?}" WORKERS="${CONVERT_WORKERS:-8}" NICE="${NICE:-10}" ARCHIVE="${ARCHIVE:?}" \
+                LOG_DIR="${OUT:?}/sameframes" OUT_NIGHT="${FOLDER:?}" \
+                bash "${HERE:?}/prepare_pynomic_products.sh" -- --same-frames-as "${PORT_RERUN:?}/reduced_py" \
+                "${convert_args[@]}"; then
+            say "the conversion failed (${OUT}/sameframes/prepare_pynomic_products.log): stopping"; exit 1
         fi
         [ -e "${SUMMARY:?}" ] || { say "the conversion wrote no ${SUMMARY}: stopping"; exit 1; }
     fi

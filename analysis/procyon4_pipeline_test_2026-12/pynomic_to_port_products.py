@@ -21,8 +21,17 @@ and checked against the port's products of the same night: row 1 the parallactic
 the Julian date, row 9 the frame time and row 10 the COADD, their product the effective exposure (0.1648 s, as the
 port's EFF_EXPT per segment).
 
+With ``--same-frames-as DIR`` (Kevin, 2026-12-11 10:33 MST: "I want the pre-clean to reject the same frames for
+each if possible", and the PSF template from the same bins as ours), the pre-clean is not run on pyNOMIC's frames:
+DIR is a port reduction of the same night made with ``--set record_frames=true`` (rerun_port_record_frames.sh), and
+pyNOMIC's frames are matched to its frames by raw frame number and chop position (``match_frames``). Only the frames
+its pre-clean kept are binned, each of its bins from the same frames (``same_frame_tasks``, ``same_frames_chunk``),
+and its IDL clean's rejections are taken for the clean products and the PSF template
+(``pipeline.write_cube_products(clean_bad=...)``).
+
 Usage: PYTHONPATH=CODE python pynomic_to_port_products.py PYNOMIC_DIR ARCHIVE OUT_NIGHT --settings-night NIGHT
        [--side left] [--workers 8] [--commit HASH] [--set KEY=JSON ...]
+       [--same-frames-as DIR [--port-pre NIGHT_SIDE] [--min-matched 0.99]]
 
 Returns
 -------
@@ -31,7 +40,9 @@ Returns
     median PSFs, their IDL-clean versions), and ``<OUT_NIGHT>_<side>_summary.json``: the source, the settings'
     source, frame counts, chunks, the placement offsets, the star center measured in each chunk's median
     (the port's ``geometry.gauss_center``, recorded, not applied), each chop position's summary, the code and its commit, and the SHA-256
-    of the pyNOMIC metadata read.
+    of the pyNOMIC metadata read; with ``--same-frames-as``, ``same_frames``: the record's folder, the matching column
+    and its counts, and per chop position the port's frames and kept frames, those matched, up to 50 unmatched, the
+    bins, the pyNOMIC frames not in the record and the bins the port's IDL clean rejects.
 stdout
     Progress and the counts of each chop position.
 """
@@ -234,6 +245,199 @@ def chunk_task(args):
     return res
 
 
+KEYS = ("frame_first", "frame_last", "inum")
+
+
+def read_frame_record(path):
+    """Read one chop position's frame record, as ``pipeline.write_frame_records`` writes it.
+
+    Parameters
+    ----------
+    path : str
+        ``<night>_<side>_frames<n>.csv``.
+
+    Returns
+    -------
+    rows : list of dict
+        Per frame: ``row``, ``chunk``, ``index``, ``frame_first``, ``frame_last``, ``kept`` and ``bin`` (int), and
+        ``inum`` (int, None when not a number).
+    """
+    import csv
+    out = []
+    with open(path) as fh:
+        for r in csv.DictReader(fh):
+            inum = r["inum"].strip()
+            out.append({"row": int(r["row"]), "chunk": int(r["chunk"]), "index": int(r["index"]),
+                        "frame_first": int(r["frame_first"]), "frame_last": int(r["frame_last"]),
+                        "inum": int(inum) if inum.isdigit() else None, "kept": int(r["kept"]), "bin": int(r["bin"])})
+    return out
+
+
+def match_frames(records, frames, chops):
+    """Match the port's frames to pyNOMIC's by raw frame number and chop position, with the key that matches most.
+
+    pyNOMIC names each chop-subtracted frame after one raw frame; the port's record gives the first and last raw
+    frame of each coadd and its IDL INUM (the next coadd's first frame). The column that matches the most frames is
+    taken.
+
+    Parameters
+    ----------
+    records : dict of int to list of dict
+        Each chop position's frame record (``read_frame_record``), keyed 1 (chop A) and 2 (chop B).
+    frames : ndarray of int, shape (n,)
+        pyNOMIC's frame numbers, where n is its number of frames.
+    chops : ndarray of str, shape (n,)
+        pyNOMIC's chop labels, ``CHOP_A`` or ``CHOP_B``.
+
+    Returns
+    -------
+    key : str
+        The record's column used: ``frame_first``, ``frame_last`` or ``inum``.
+    where : dict of int to dict of int to int
+        For each chop position, the pyNOMIC frame index of each matched record row, keyed by ``row``.
+    counts : dict of str to int
+        Frames matched by each column, both chop positions together.
+
+    Raises
+    ------
+    SystemExit
+        When a pyNOMIC frame number appears twice in one chop position.
+    """
+    lookup = {}
+    for i, (f, c) in enumerate(zip(np.asarray(frames).tolist(), np.asarray(chops).tolist())):
+        if (int(f), c) in lookup:
+            raise SystemExit(f"pyNOMIC frame {f} ({c}) appears twice")
+        lookup[(int(f), c)] = i
+    label = {1: "CHOP_A", 2: "CHOP_B"}
+    counts = {k: sum(1 for cn, rows in records.items() for r in rows
+                     if r[k] is not None and (r[k], label[cn]) in lookup) for k in KEYS}
+    key = max(KEYS, key=lambda k: counts[k])
+    where = {}
+    for cn, rows in records.items():
+        where[cn] = {r["row"]: lookup[(r[key], label[cn])] for r in rows
+                     if r[key] is not None and (r[key], label[cn]) in lookup}
+    return key, where, counts
+
+
+def same_frame_tasks(rec, cn, where, meta, st, dy, dx, min_matched=0.99):
+    """Group the pyNOMIC frames that match the port's kept frames into the port's bins, one task per port chunk.
+
+    Parameters
+    ----------
+    rec : list of dict
+        The chop position's frame record (``read_frame_record``).
+    cn : int
+        1 for chop A, 2 for chop B.
+    where : dict of int to int
+        The pyNOMIC frame index of each matched record row (``match_frames``).
+    meta : dict
+        ``read_meta``'s pyNOMIC frames.
+    st : dict
+        Settings.
+    dy, dx : int
+        Placement offsets (``placement``).
+    min_matched : float, default 0.99
+        Least fraction of the port's kept frames that must be found among pyNOMIC's.
+
+    Returns
+    -------
+    tasks : list of tuple
+        ``(c, cn, groups, n_in, bad, st, dy, dx)`` per port chunk, for ``same_frames_chunk``: ``groups`` holds each
+        bin's ``(bin, files, angles, exptimes, coadds)`` in bin order; ``n_in`` is the port's frame count of the
+        chunk and ``bad`` the indices of its frames left out (rejected by the port's pre-clean, or not in pyNOMIC's).
+    stats : dict
+        ``port_frames``, ``port_kept``, ``matched_kept``, ``unmatched_kept`` (up to 50 of their first raw frame
+        numbers) and ``bins``.
+
+    Raises
+    ------
+    SystemExit
+        When the record's bins are not 0..B-1 in chunk order, too few kept frames match, or a bin has none.
+    """
+    kept = [r for r in rec if r["kept"] == 1]
+    order = [r["bin"] for r in sorted(kept, key=lambda r: (r["chunk"], r["index"]))]
+    bins = sorted(set(order))
+    if bins != list(range(len(bins))) or order != sorted(order):
+        raise SystemExit(f"chop {cn}: the record's bins are not 0..{len(bins) - 1} in chunk order")
+    matched = [r for r in kept if r["row"] in where]
+    if len(matched) < min_matched * len(kept):
+        raise SystemExit(f"chop {cn}: only {len(matched)} of the port's {len(kept)} kept frames are among pyNOMIC's "
+                         f"(at least {min_matched:.0%} needed)")
+    by_bin = {}
+    for r in sorted(matched, key=lambda r: (r["chunk"], r["index"])):
+        by_bin.setdefault(r["bin"], []).append(r)
+    empty = [b for b in bins if b not in by_bin]
+    if empty:
+        raise SystemExit(f"chop {cn}: {len(empty)} bins have none of pyNOMIC's frames, e.g. {empty[:10]}")
+    tasks = []
+    for c in sorted({r["chunk"] for r in rec}):
+        rows_c = [r for r in rec if r["chunk"] == c]
+        groups, used = [], set()
+        for b in sorted({r["bin"] for r in rows_c if r["kept"] == 1}):
+            idx = [where[r["row"]] for r in by_bin[b]]
+            used.update(r["row"] for r in by_bin[b])
+            groups.append((b, [meta["files"][i] for i in idx], meta["angles"][idx], meta["exptimes"][idx],
+                           meta["coadds"][idx]))
+        bad = sorted(r["index"] for r in rows_c if r["row"] not in used)
+        tasks.append((c, cn, groups, len(rows_c), bad, st, dy, dx))
+    stats = {"port_frames": len(rec), "port_kept": len(kept), "matched_kept": len(matched),
+             "unmatched_kept": [r["frame_first"] for r in kept if r["row"] not in where][:50], "bins": len(bins)}
+    return tasks, stats
+
+
+def same_frames_chunk(args):
+    """Place one port chunk's matched pyNOMIC frames, peak-scale them and bin them in the port's bins.
+
+    Parameters
+    ----------
+    args : tuple
+        ``same_frame_tasks``' ``(c, cn, groups, n_in, bad, st, dy, dx)``.
+
+    Returns
+    -------
+    res : dict
+        As ``chunk_task`` returns, with ``n_in`` and ``bad`` from the port's record (the pre-clean is not run on
+        pyNOMIC's frames, so ``corrs``, ``noises`` and ``peaks`` are empty), one binned frame per group in
+        ``binned`` (each the IDL median of its frames after ``pre_peak_scale``, ``binning.prebin`` on that group
+        alone), its mean angle and summed exposure, the used frames' COADDs, and ``bins``, the port's bin numbers.
+    """
+    from reduce_nomic import binning, geometry
+    c, cn, groups, n_in, bad, st, dy, dx = args
+    r = int(st["radius"])
+    files = [f for g in groups for f in g[1]]
+    cube = np.full((len(files), 2 * r, 2 * r), np.nan, dtype=np.float32)
+    for j, f in enumerate(files):
+        d = fits.getdata(f)
+        cube[j, dy:dy + d.shape[0], dx:dx + d.shape[1]] = d
+    center = None
+    if len(files):
+        med = np.nanmedian(cube[:, r - 64:r + 64, r - 64:r + 64], axis=0).astype(np.float64)
+        try:                                    # the port's default estimator, measured only
+            xc, yc = geometry.gauss_center(med)
+            center = [xc + r - 64, yc + r - 64]
+        except RuntimeError:
+            center = None
+    if st["pre_peak_scale"] and len(files):
+        cube /= np.nanmax(cube, axis=(1, 2))[:, None, None]
+    out, ang_b, exp_b, coadds, bins = [], [], [], [], []
+    k = 0
+    for b, fl, a, e, co in groups:
+        m = len(fl)
+        fb, ab, eb = binning.prebin(cube, np.asarray(a, float), np.asarray(e, float), dict(st, prebin=m),
+                                    index=np.arange(k, k + m))
+        out.append(fb[0])
+        ang_b.append(float(ab[0]))
+        exp_b.append(float(eb[0]))
+        coadds.extend(np.asarray(co).tolist())
+        bins.append(int(b))
+        k += m
+    return {"chunk": c, "cn": cn, "n_in": int(n_in), "bad": list(bad), "shifts": [], "center": center,
+            "center_idl": None, "center_gauss": center, "center_used": None, "dropped": None, "corrs": [],
+            "noises": [], "peaks": [], "thumb": None,
+            "binned": np.asarray(out, dtype=np.float32) if out else None, "angles": ang_b, "exptimes": exp_b,
+            "coadds": coadds, "bins": bins}
+
+
 def main(argv=None):
     """Convert pyNOMIC's aligned frames of one night into port products and write their summary.
 
@@ -257,6 +461,13 @@ def main(argv=None):
     ap.add_argument("--commit", default="unknown", help="the reduce_nomic commit of the code used, for the summary")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=JSON",
                     help="override a port setting after the night's (repeatable; for tests), e.g. radius=30")
+    ap.add_argument("--same-frames-as", default=None, metavar="DIR",
+                    help="a port reduction of the same night with its frame record (<pre>_frames1.csv, _frames2.csv, "
+                         "<pre>_summary.json): bin only the frames its pre-clean kept, in its bins, and take its IDL "
+                         "clean, instead of running the pre-clean and the clean on pyNOMIC's frames")
+    ap.add_argument("--port-pre", default=None, help="that reduction's <night>_<side> (default <settings night>_<side>)")
+    ap.add_argument("--min-matched", type=float, default=0.99,
+                    help="least fraction of its kept frames that must be among pyNOMIC's (default 0.99)")
     a = ap.parse_args(argv)
     import reduce_nomic
     from reduce_nomic import pipeline
@@ -287,20 +498,44 @@ def main(argv=None):
     print(f"{n} pyNOMIC frames of {shape[0]} x {shape[1]} px, placed at (y {dy}, x {dx}) in "
           f"{2 * int(st['radius'])} x {2 * int(st['radius'])} px; {len(chunks)} chunks of {int(st['frame_limit'])} rows",
           flush=True)
-    tasks = []
-    for cn in (1, 2):
-        which = "CHOP_A" if cn == 1 else "CHOP_B"
-        for c, (lo, hi) in enumerate(chunks):
-            rows = [i for i in range(lo, hi) if meta["chops"][i] == which]
-            tasks.append((c, cn, [meta["files"][i] for i in rows], meta["angles"][rows], meta["exptimes"][rows],
-                          meta["coadds"][rows], st, dy, dx))
+    tasks, same, clean = [], None, {1: None, 2: None}
+    if a.same_frames_as:
+        port_pre = a.port_pre or f"{a.settings_night}_{a.side}"
+        records = {cn: read_frame_record(os.path.join(a.same_frames_as, f"{port_pre}_frames{cn}.csv")) for cn in (1, 2)}
+        port_summary = json.load(open(os.path.join(a.same_frames_as, f"{port_pre}_summary.json")))
+        key, where, counts = match_frames(records, meta["frames"], meta["chops"])
+        same = {"same_frames_as": os.path.abspath(a.same_frames_as), "port_pre": port_pre, "match_key": key,
+                "match_counts": counts, "cubes": {}}
+        for cn in (1, 2):
+            t, stats = same_frame_tasks(records[cn], cn, where[cn], meta, st, dy, dx, a.min_matched)
+            if int(port_summary["cubes"][str(cn)]["binned"]) != stats["bins"]:
+                raise SystemExit(f"chop {cn}: the record has {stats['bins']} bins, its summary "
+                                 f"{port_summary['cubes'][str(cn)]['binned']}")
+            which = "CHOP_A" if cn == 1 else "CHOP_B"
+            stats["pynomic_frames_not_in_record"] = int(np.sum(meta["chops"] == which)) - len(where[cn])
+            clean[cn] = list(port_summary["cubes"][str(cn)]["clean_bad"])
+            stats["clean_bad_from_port"] = len(clean[cn])
+            same["cubes"][cn] = stats
+            tasks += t
+            print(f"chop {'AB'[cn - 1]}: {stats['matched_kept']} of the port's {stats['port_kept']} kept frames matched "
+                  f"by {key} into its {stats['bins']} bins; {stats['pynomic_frames_not_in_record']} pyNOMIC frames "
+                  f"not in its record; its IDL clean rejects {len(clean[cn])} bins", flush=True)
+        work = same_frames_chunk
+    else:
+        for cn in (1, 2):
+            which = "CHOP_A" if cn == 1 else "CHOP_B"
+            for c, (lo, hi) in enumerate(chunks):
+                rows = [i for i in range(lo, hi) if meta["chops"][i] == which]
+                tasks.append((c, cn, [meta["files"][i] for i in rows], meta["angles"][rows], meta["exptimes"][rows],
+                              meta["coadds"][rows], st, dy, dx))
+        work = chunk_task
     os.makedirs(out_dir, exist_ok=True)
     results = []
     with get_context("fork").Pool(max(1, a.workers)) as pool:     # forked workers, as the port's pools
-        for k, res in enumerate(pool.imap_unordered(chunk_task, tasks), 1):
+        for k, res in enumerate(pool.imap_unordered(work, tasks), 1):
             results.append(res)
             if k % 10 == 0 or k == len(tasks):
-                print(f"{time.strftime('%H:%M:%S')} chunks pre-cleaned and pre-binned: {k}/{len(tasks)} "
+                print(f"{time.strftime('%H:%M:%S')} chunks {'binned in the port' + chr(39) + 's bins' if same else 'pre-cleaned and pre-binned'}: {k}/{len(tasks)} "
                       f"({(time.time() - t0) / 60:.1f} min)", flush=True)
     results.sort(key=lambda r: (r["cn"], r["chunk"]))
     summary = {"night": a.out_night, "night_old": None, "side": a.side, "source": os.path.abspath(a.pynomic_dir),
@@ -309,10 +544,15 @@ def main(argv=None):
                "settings_overrides": {k: v for k, v in over.items() if k != "archive"},
                "code": os.path.dirname(reduce_nomic.__file__), "commit": a.commit, "pynomic_sha256": meta["sha256"],
                "n_frames": n, "frame_shape": list(shape), "placement_dy_dx": [dy, dx], "chunks": len(chunks),
-               "frames_first_last": [int(meta["frames"][0]), int(meta["frames"][-1])], "cubes": {}}
+               "frames_first_last": [int(meta["frames"][0]), int(meta["frames"][-1])], "same_frames": same,
+               "cubes": {}}
     for cn in (1, 2):
         res = [r for r in results if r["cn"] == cn]
-        summary["cubes"][cn] = pipeline.write_cube_products(res, cn, st, out_dir, pre, a.side)
+        if same is not None:
+            got = [b for r in res for b in r["bins"]]
+            if got != list(range(same["cubes"][cn]["bins"])):
+                raise SystemExit(f"chop {cn}: the binned frames are not the record's bins in order")
+        summary["cubes"][cn] = pipeline.write_cube_products(res, cn, st, out_dir, pre, a.side, clean_bad=clean[cn])
         v = summary["cubes"][cn]
         print(f"chop {'AB'[cn - 1]}: {v['frames_in']} frames in, {v['pre_clean_bad']} pre-clean rejected, "
               f"{v['binned']} binned (the IDL clean keeps {v['final']})", flush=True)

@@ -2,7 +2,8 @@
 # Build the KLIP-TPE inputs of the Procyon_4 pipeline test: our port's frames and Vivek's pyNOMIC frames, set up alike.
 #
 # usage: ARCHIVE="$HOME/mnt/NOMIC" COMMAND_ARCHIVE=/mnt/RAID64TB/NOMIC PY="$HOME/venv/bin/python" \
-#        [TAG=pipeline_test] bash analysis/procyon4_pipeline_test_2026-12/build_inputs_pipeline_test.sh [reduce_nomic | pynomic] ...
+#        [TAG=pipeline_test] bash analysis/procyon4_pipeline_test_2026-12/build_inputs_pipeline_test.sh \
+#        [reduce_nomic | pynomic | pynomic_sameframes] ...
 #
 # Kevin, 2026-12-11 08:08 MST: "I want to run the same KLIP-TPE optimization setup on those frames, and on our
 # reduce_nomic_py version of Procyon_4". He chose the 5 + 6 set-up for both (analysis/procyon5-6_2026-12/
@@ -19,8 +20,9 @@
 #
 # Parameters
 # ----------
-# reduce_nomic | pynomic : str, one or both, default both
-#     The input sets to build.
+# reduce_nomic | pynomic | pynomic_sameframes : str, one or more, default reduce_nomic and pynomic
+#     The input sets to build: pynomic_sameframes is Procyon_20211220_pyNOMIC_sameframes, pyNOMIC's frames binned
+#     with the port's pre-clean decisions, bins and IDL clean (Kevin, 2026-12-11 10:33 MST).
 # ARCHIVE : environment variable, path
 #     NOMIC archive root where this runs (~/mnt/NOMIC in the device sandbox).
 # COMMAND_ARCHIVE : environment variable, path, default $ARCHIVE
@@ -62,6 +64,8 @@ for s in "${sets[@]}"; do
     case "${s:?}" in
         reduce_nomic) "${PY:?}" "${TOOL:?}" "${ARCHIVE:?}" Procyon_20211220 "${common[@]}" ;;
         pynomic)      "${PY:?}" "${TOOL:?}" "${ARCHIVE:?}" Procyon_20211220_pyNOMIC "${common[@]}" ;;
-        *)            echo "unknown set ${s}: give reduce_nomic or pynomic" >&2; exit 2 ;;
+        pynomic_sameframes)
+                      "${PY:?}" "${TOOL:?}" "${ARCHIVE:?}" Procyon_20211220_pyNOMIC_sameframes "${common[@]}" ;;
+        *)            echo "unknown set ${s}: give reduce_nomic, pynomic or pynomic_sameframes" >&2; exit 2 ;;
     esac
 done
