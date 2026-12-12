@@ -54,8 +54,10 @@ def make_run(tmp_path):
     ]
     with open(run / "results.jsonl", "w") as f:
         for a, i, s, r, t, b, parts in recs:
-            f.write(json.dumps({"annulus": a, "index": i, "score": s, "reduce_s": r, "meta": {"t_dispatch": t},
-                                "config": {"params": {"bin": b}}, "k_used": {p: 5 for p in parts}}) + "\n")
+            phase = "warmup" if (a, i) in ((0, 0), (0, 2)) else "tpe"
+            f.write(json.dumps({"annulus": a, "index": i, "phase": phase, "score": s, "reduce_s": r,
+                                "meta": {"t_dispatch": t}, "config": {"params": {"bin": b}},
+                                "k_used": {p: 5 for p in parts}}) + "\n")
         f.write(json.dumps({"annulus": 1, "index": 2, "score": None}) + "\n")  # no score: left out
     return str(run)
 
@@ -79,6 +81,7 @@ def test_annulus_block(tmp_path):
     assert row["bin_top"] == 17.5  # the 2 best: bins 16 and 19
     assert row["both"] == 0.75
     assert row["light"] == (2, 3.0, 4.0) and row["heavy"] == (2, 8.0, 9.0)
+    assert row["light_w"] == (1, 2.0, 2.0) and row["heavy_w"] == (1, 9.0, 9.0)  # the warm-up trials alone
     assert row["winner"] == ("eval 3, bin 16, left_A k 19 n_ang 1; left_B k 9 n_ang 3; validated 9.164 "
                              "on fresh draws")
     row2 = tc.annulus_block(trials[1], os.path.join(run, "annulus02"), 2)
@@ -91,7 +94,7 @@ def test_report_and_main(tmp_path, capsys):
     run = make_run(tmp_path)
     text = tc.report([run], ["Alice"], 2)
     assert "annulus 1 winner: eval 3, bin 16" in text and "annulus 2 winner: running" in text
-    assert "1.00*" in text and "1.50 " in text
+    assert "1.00*" in text and "1.50 " in text and "random warm-up trials only" in text
     out = str(tmp_path / "costs")
     assert tc.main([run, "--labels", "Alice", "--top", "2", "--out", out]) == 0
     assert tc.main([run, "--top", "2", "--out", out]) == 0

@@ -10,7 +10,8 @@ annulus is done, ``annulusNN/annulus_done.json`` and ``final_setup.txt``, and re
 - the trials, the search's hours, and the reductions' seconds (median, 90th percentile, sum);
 - the share of trials at each binning (1, 2-4, 5-9, 10 and more), the median bin of the M best trials, and the share
   of trials that used both partitions;
-- the score at light (bin <= 4) and heavy (bin >= 10) binning: trials, median and maximum;
+- the score at light (bin <= 4) and heavy (bin >= 10) binning: trials, median and maximum, over all trials and over
+  the random warm-up trials alone, whose parameters both runs draw the same way;
 - the winner's eval, bin, partitions, per-partition k and n_ang, and validated score on fresh draws.
 
 Usage: trial_costs.py RUN_DIR [RUN_DIR ...] [--labels NAME ...] [--top M] [--out PREFIX]
@@ -47,9 +48,9 @@ def read_records(path):
     -------
     trials : dict of int to list of dict
         For each annulus (counted from 0) its trials in index order, the last record of a trial counting. Each is a
-        dict with ``index``, ``score``, ``reduce_s``, ``t`` (dispatch time, Unix seconds, or None), ``bin`` (the
-        linked temporal binning) and ``parts`` (sorted tuple of the partitions the reduction used). Records without
-        a score are left out.
+        dict with ``index``, ``phase`` (``seed``, ``warmup``, ``explore``, ``local`` or ``tpe``), ``score``,
+        ``reduce_s``, ``t`` (dispatch time, Unix seconds, or None), ``bin`` (the linked temporal binning) and
+        ``parts`` (sorted tuple of the partitions the reduction used). Records without a score are left out.
     """
     last = {}
     with open(path) as f:
@@ -62,7 +63,7 @@ def read_records(path):
             meta = r.get("meta") or {}
             params = (r.get("config") or {}).get("params") or {}
             last[(int(r["annulus"]), int(r["index"]))] = {
-                "index": int(r["index"]), "score": float(r["score"]),
+                "index": int(r["index"]), "phase": r.get("phase"), "score": float(r["score"]),
                 "reduce_s": float(r["reduce_s"]) if r.get("reduce_s") is not None else np.nan,
                 "t": meta.get("t_dispatch"), "bin": params.get("bin"),
                 "parts": tuple(sorted((r.get("k_used") or {}).keys()))}
@@ -91,8 +92,8 @@ def annulus_block(recs, ann_dir, top):
         ``done`` (bool), ``red_med``, ``red_p90``, ``red_sum_h`` (reduction seconds' median and 90th percentile, and
         their sum in hours), ``bin_frac`` (share of trials in each of ``BIN_CLASSES``), ``bin_top`` (median bin of
         the ``top`` best), ``both`` (share of trials that used two or more partitions), ``light`` and ``heavy``
-        (``(n, median score, max score)`` at bin <= 4 and bin >= 10), and ``winner`` (a one-line description, or
-        "running").
+        (``(n, median score, max score)`` at bin <= 4 and bin >= 10), ``light_w`` and ``heavy_w`` (the same over
+        the warm-up trials alone), and ``winner`` (a one-line description, or "running").
     """
     done_path = os.path.join(ann_dir, "annulus_done.json")
     done = os.path.exists(done_path)
@@ -107,7 +108,9 @@ def annulus_block(recs, ann_dir, top):
     frac = [float(np.mean((bins >= lo) & (bins <= hi))) for _, lo, hi in BIN_CLASSES]
     best = sorted(recs, key=lambda r: -r["score"])[:top]
     cls = {}
-    for name, keep in (("light", bins <= 4), ("heavy", bins >= 10)):
+    warm = np.array([r["phase"] == "warmup" for r in recs])
+    for name, keep in (("light", bins <= 4), ("heavy", bins >= 10), ("light_w", (bins <= 4) & warm),
+                       ("heavy_w", (bins >= 10) & warm)):
         s = np.array([r["score"] for r, k in zip(recs, keep) if k])
         cls[name] = (len(s), float(np.median(s)), float(s.max())) if len(s) else (0, np.nan, np.nan)
     winner = "running"
@@ -123,7 +126,7 @@ def annulus_block(recs, ann_dir, top):
             "red_p90": float(np.nanpercentile(red, 90)), "red_sum_h": float(np.nansum(red)) / 3600.0,
             "bin_frac": frac, "bin_top": float(np.nanmedian([r["bin"] for r in best if r["bin"] is not None])),
             "both": float(np.mean([len(r["parts"]) >= 2 for r in recs])), "light": cls["light"],
-            "heavy": cls["heavy"], "winner": winner}
+            "heavy": cls["heavy"], "light_w": cls["light_w"], "heavy_w": cls["heavy_w"], "winner": winner}
 
 
 def report(runs, labels, top):
@@ -162,6 +165,11 @@ def report(runs, labels, top):
                    "   (score)")
         for a, row in rows.items():
             (n1, m1, x1), (n2, m2, x2) = row["light"], row["heavy"]
+            out.append(f"{a + 1:5d}{n1:10d}{m1:8.2f}{x1:8.2f}{n2:12d}{m2:8.2f}{x2:8.2f}")
+        out.append(f"{'ann':>5s}{'bin<=4 n':>10s}{'median':>8s}{'max':>8s}{'bin>=10 n':>12s}{'median':>8s}{'max':>8s}"
+                   "   (score, random warm-up trials only)")
+        for a, row in rows.items():
+            (n1, m1, x1), (n2, m2, x2) = row["light_w"], row["heavy_w"]
             out.append(f"{a + 1:5d}{n1:10d}{m1:8.2f}{x1:8.2f}{n2:12d}{m2:8.2f}{x2:8.2f}")
         for a, row in rows.items():
             out.append(f"  annulus {a + 1} winner: {row['winner']}")
