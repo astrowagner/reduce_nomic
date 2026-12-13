@@ -1,7 +1,8 @@
 """Cross-check the numbers printed in the Procyon_4 report against their sources.
 
-Version 2: reads Appendix A rows whose exponents pdftotext puts on the row's own
-line as well as on the line above, and matches rows by separation.
+Reads Table A1 (the final curves, in either version of the report) with exponents
+that pdftotext puts on the row's own line or on the line above, and matches rows
+by separation.
 
 Two checks, both read-only:
 
@@ -14,7 +15,7 @@ Two checks, both read-only:
 
 Usage
 -----
-python3 -I -B check_report_numbers_v2.py REPORT_TEXT FINAL_CURVES_REPORT MAKE_REPORT DOC [DOC ...]
+python3 -I -B check_report_numbers.py REPORT_TEXT FINAL_CURVES_REPORT MAKE_REPORT DOC [DOC ...]
 
 Parameters
 ----------
@@ -23,7 +24,7 @@ REPORT_TEXT : str
 FINAL_CURVES_REPORT : str
     ``final_curves_20261213_072116.txt`` from patrick.
 MAKE_REPORT : str
-    ``make_report.py`` that built the PDF.
+    ``make_report.py`` or ``make_report_v2.py``, whichever built the PDF.
 DOC : str
     Local copies of ``claude/procyon4-pipeline-test.md`` and
     ``claude/procyon4-pipeline-test-log.md``.
@@ -57,7 +58,7 @@ def appendix_rows(text):
         pdftotext set it above the row, from the line above.
     """
     lines = text.splitlines()
-    start = next(i for i, l in enumerate(lines) if "Appendix A. The Final Curves" in l)
+    start = next(i for i, l in enumerate(lines) if "Table A1." in l)
     rows = {}
     for i in range(start, len(lines)):
         m = ROW.match(lines[i])

@@ -93,3 +93,93 @@ def test_figure_and_report_build_and_refuse_to_overwrite(tmp_path):
     assert "Appendix A" in text and "1.40" in text and "0.90" in text
     with pytest.raises(FileExistsError):
         make_report.build(str(po), str(pp), str(png), str(pdf))
+
+
+def write_fits(path, data, cards):
+    """Write a 2-D float32 FITS image with extra header cards, for the reader's tests.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        File to write.
+    data : ndarray, shape (ny, nx)
+        Image.
+    cards : list of tuple
+        Extra (keyword, value) cards; strings are quoted.
+
+    Returns
+    -------
+    None
+        Writes ``path``.
+    """
+    def card(k, v):
+        v = "'%s'" % v if isinstance(v, str) else str(v)
+        return ("%-8s= %20s" % (k, v)).ljust(80)
+    head = [card("SIMPLE", "T"), card("BITPIX", -32), card("NAXIS", 2), card("NAXIS1", data.shape[1]),
+            card("NAXIS2", data.shape[0])] + [card(k, v) for k, v in cards] + ["END".ljust(80)]
+    h = "".join(head).encode("ascii")
+    h += b" " * (-len(h) % 2880)
+    d = data.astype(">f4").tobytes()
+    d += b"\0" * (-len(d) % 2880)
+    path.write_bytes(h + d)
+
+
+def test_read_fits_and_injected_sources(tmp_path):
+    """The FITS reader returns the image and the header; the sources come back in order."""
+    import plot_report_v2_figures as prf
+    data = np.arange(20, dtype=float).reshape(4, 5)
+    p = tmp_path / "inj.fits"
+    write_fits(p, data, [("INJNSRC", 2), ("INJRHO1", 0.42), ("INJPA1", 64.7), ("INJCON1", 5e-4),
+                         ("INJRHO2", 1.1), ("INJPA2", 128.5), ("INJCON2", 1.68e-4), ("IMGTYPE", "test")])
+    kv, img = prf.read_fits(str(p))
+    assert img.shape == (4, 5) and np.array_equal(img, data)
+    assert kv["IMGTYPE"] == "test"
+    rho, pa, con = prf.injected_sources(kv)
+    assert np.allclose(rho, [0.42, 1.1]) and np.allclose(pa, [64.7, 128.5]) and np.allclose(con, [5e-4, 1.68e-4])
+
+
+def test_radial_sigma_is_flat_for_white_noise():
+    """The radial robust σ of unit white noise is about 1 at every radius with data."""
+    import plot_report_v2_figures as prf
+    rng = np.random.default_rng(3)
+    img = rng.normal(size=(201, 201))
+    sig = prf.radial_sigma(img, 100.0, 100.0)
+    yy, xx = np.indices(img.shape)
+    r = np.hypot(xx - 100, yy - 100)
+    assert abs(np.median(sig[(r > 20) & (r < 90)]) - 1.0) < 0.05
+
+
+def test_extract_trials_names_the_chops():
+    """Partition names map to A, B or AB."""
+    import extract_trials
+    assert extract_trials.chops(("left_A", "left_B")) == "AB"
+    assert extract_trials.chops(("left_B",)) == "B"
+    assert extract_trials.chops(()) == ""
+
+
+def test_report_v2_builds_and_refuses_to_overwrite(tmp_path):
+    """Version 2 of the report builds from two synthetic curves and four small figures."""
+    pytest.importorskip("reportlab")
+    pypdf = pytest.importorskip("pypdf")
+    from PIL import Image
+    import make_report_v2
+
+    seps = np.array(SEPS)
+    ours = 1e-4 * seps ** -1.0 + 3e-5
+    pyn = ours * np.where(seps < 1.5, 1.4, 0.9)
+    settled = [12] * 15 + [11, 10, 10, 9, 8, 8, 7, 7, 7, 7]
+    po, pp = tmp_path / "ours.txt", tmp_path / "pynomic.txt"
+    write_curve(po, seps, ours, settled)
+    write_curve(pp, seps, pyn, settled)
+    figs = []
+    for k, (w, h) in enumerate(((1950, 1060), (2350, 1830), (2490, 1080), (2290, 1270))):
+        f = tmp_path / ("fig%d.png" % k)
+        Image.new("RGB", (w, h), (200, 200 - 20 * k, 255)).save(f, dpi=(300, 300) if k == 0 else (400, 400))
+        figs.append(str(f))
+    pdf = tmp_path / "report_v2.pdf"
+    n = make_report_v2.build(str(po), str(pp), *figs, str(pdf))
+    assert n >= 3 and len(pypdf.PdfReader(str(pdf)).pages) == n
+    text = "".join(page.extract_text() for page in pypdf.PdfReader(str(pdf)).pages)
+    assert "Key Results" in text and "Figure 4." in text and "Table A2." in text
+    with pytest.raises(FileExistsError):
+        make_report_v2.build(str(po), str(pp), *figs, str(pdf))
