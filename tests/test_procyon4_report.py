@@ -239,3 +239,53 @@ def test_png_image_sha_ignores_added_chunks(tmp_path):
     assert "caBX" in tb and "caBX" not in ta
     assert np.array_equal(np.asarray(Image.open(pb)), a)
     assert png_image_sha.runs(["IHDR", "IDAT", "IDAT", "IDAT", "IEND"]) == "IHDR IDATx3 IEND"
+
+
+def test_manuscript_values_follow_the_curves(tmp_path):
+    """The manuscript's curve numbers and Table 3 come from the two curves, and its parser reads Table 3 back."""
+    import check_manuscript_numbers as cmn
+    import make_manuscript as mm
+    seps = np.array(SEPS)
+    idl = 1e-4 * seps ** -1.0 + 3e-5
+    pyn = idl * np.where(seps < 1.5, np.where(seps < 0.5, 1.02, 1.6), 0.9)
+    settled = [12] * 14 + [11, 10, 10, 9, 8, 8, 7, 7, 7, 7, 6]  # as in the real curves
+    pi, pp = tmp_path / "idl.txt", tmp_path / "pyn.txt"
+    write_curve(pi, seps, idl, settled)
+    write_curve(pp, seps, pyn, settled)
+    c_idl, st = pfc.read_final_curve(str(pi))
+    c_pyn, _ = pfc.read_final_curve(str(pp))
+    v = mm.values(c_idl, c_pyn, st)
+    assert v["MED_IN"] == "1.60" and v["MED_OUT"] == "0.90" and v["PCT_OUT"] == "10"
+    assert v["N_IN"] == "five" and v["N_OUT"] == "20" and v["N_BELOW"] == "20"
+    assert v["R0"] == "1.02" and v["SEP0"] == "0\\farcs35"
+    assert v["NPA_IN"] == "12" and v["NPA_SEP"] == "3\\farcs2" and (v["NPA_LO"], v["NPA_HI"]) == ("6", "11")
+    rows = cmn.table3_rows(v["ROWS"])
+    assert sorted(rows) == sorted(round(s, 3) for s in SEPS)
+    ann, a, b, r, n = rows[0.35]
+    assert ann == 1 and n == 12 and abs(a - idl[0]) < 0.006 * idl[0] and abs(r - 1.02) < 0.006
+
+
+def test_manuscript_formatting_helpers():
+    """Angles, scientific notation, counts and placeholders are written as the text needs."""
+    import make_manuscript as mm
+    assert mm.arcsec(0.583) == "0\\farcs58" and mm.arcsec(3.2, "%.1f") == "3\\farcs2"
+    assert mm.sci_tex(2.6502e-4) == "2.65\\times10^{-4}" and mm.sci_tex(3.9e-5) == "3.90\\times10^{-5}"
+    assert mm.count_word(5) == "five" and mm.count_word(20) == "20"
+    assert mm.fill("a @@X@@ b", {"X": "1"}) == "a 1 b"
+    with pytest.raises(ValueError):
+        mm.fill("a @@X@@ @@Y@@", {"X": "1"})
+
+
+def test_manuscript_figure_keeps_the_column_width(tmp_path):
+    """A column figure is saved at exactly the AASTeX column width, 3.35 in."""
+    pypdf = pytest.importorskip("pypdf")
+    import plot_manuscript_figures as pmf
+    plt = pmf.setup_style()
+    seps = np.array(SEPS)
+    idl = 1e-4 * seps ** -1.0 + 3e-5
+    fig = pmf.draw_curves(seps, idl, idl * 0.95)
+    out = tmp_path / "fig2.pdf"
+    fig.savefig(out)
+    plt.close(fig)
+    box = pypdf.PdfReader(str(out)).pages[0].mediabox
+    assert abs(float(box.width) / 72 - pmf.COLUMN_W) < 0.01 and abs(float(box.height) / 72 - 3.75) < 0.01
