@@ -183,3 +183,59 @@ def test_report_v2_builds_and_refuses_to_overwrite(tmp_path):
     assert "Key Results" in text and "Figure 4." in text and "Table A2." in text
     with pytest.raises(FileExistsError):
         make_report_v2.build(str(po), str(pp), *figs, str(pdf))
+
+
+def add_chunk(png_bytes, ctype, payload, after_ihdr=False):
+    """Insert an ancillary chunk into a PNG file's bytes, for the image-hash tests.
+
+    Parameters
+    ----------
+    png_bytes : bytes
+        A whole PNG file.
+    ctype : bytes
+        The 4-byte chunk type, such as b"caBX".
+    payload : bytes
+        The chunk's data.
+    after_ihdr : bool, default False
+        Insert right after IHDR; otherwise just before IEND.
+
+    Returns
+    -------
+    bytes
+        The PNG with the chunk added, its CRC set.
+    """
+    import struct
+    import zlib
+    chunk = struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+    if after_ihdr:
+        cut = 8 + 12 + struct.unpack(">I", png_bytes[8:12])[0]
+    else:
+        cut = png_bytes.rindex(b"IEND") - 4
+    return png_bytes[:cut] + chunk + png_bytes[cut:]
+
+
+def test_png_image_sha_ignores_added_chunks(tmp_path):
+    """An added chunk changes the file hash but not the image hash; other pixels change both."""
+    from PIL import Image
+    import png_image_sha
+    rng = np.random.default_rng(5)
+    a = rng.integers(0, 255, size=(40, 60, 4), dtype=np.uint8)
+    pa = tmp_path / "a.png"
+    Image.fromarray(a).save(pa)
+    raw = pa.read_bytes()
+    pb, pc = tmp_path / "b.png", tmp_path / "c.png"
+    pb.write_bytes(add_chunk(raw, b"caBX", b"provenance record"))
+    pc.write_bytes(add_chunk(raw, b"tEXt", b"Comment\x00copied", after_ihdr=True))
+    a2 = a.copy()
+    a2[3, 7, 0] ^= 1
+    pd_ = tmp_path / "d.png"
+    Image.fromarray(a2).save(pd_)
+    fa, ia, ta = png_image_sha.image_sha(str(pa))
+    fb, ib, tb = png_image_sha.image_sha(str(pb))
+    fc, ic, _ = png_image_sha.image_sha(str(pc))
+    fd, idd, _ = png_image_sha.image_sha(str(pd_))
+    assert fb != fa and fc != fa and ib == ia and ic == ia
+    assert idd != ia
+    assert "caBX" in tb and "caBX" not in ta
+    assert np.array_equal(np.asarray(Image.open(pb)), a)
+    assert png_image_sha.runs(["IHDR", "IDAT", "IDAT", "IDAT", "IEND"]) == "IHDR IDATx3 IEND"
