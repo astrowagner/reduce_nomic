@@ -113,6 +113,8 @@ def read_election(run):
         sweep = ""
         with open(epath) as f:
             for line in f:
+                if line.startswith("#"):
+                    continue  # the header explains the rule, "a finalist replaces the winner when ..."
                 if line.startswith("== sweep"):
                     sweep = line.strip("= \n")
                 elif " replaces " in line:

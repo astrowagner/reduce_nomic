@@ -50,7 +50,9 @@ def make_run(root, name, curve, settled, changed):
         note = "run_pipeline_test validation, changed" if a == changed else "run_pipeline_test winner, the validation's winner"
         win.append(f"{a}   /mnt/x/{name}/run_pipeline_test  {100 * a + 5}    # {note}")
     (run / "final_grid" / "winners.txt").write_text("\n".join(win) + "\n")
-    el = ["# klip_tpe final-image grid -- 2026-12-11T23:48:47", "", "== sweep 1 =="]
+    el = ["# klip_tpe final-image grid -- 2026-12-11T23:48:47",
+          "# election: ... a finalist replaces the winner when its mean paired gain exceeds 2 x its standard error",
+          "", "== sweep 1 =="]
     for a in (1, 2):
         if a == changed:
             el.append(f"annulus {a}  36 points  run_pipeline_test validation eval 99 replaces run_pipeline_test eval 7  (5 reductions)")
@@ -94,8 +96,8 @@ def test_read_election(tmp_path):
     _, r2 = two_runs(tmp_path)
     winners, changes = cf.read_election(r2)
     assert winners[1] == "2 205 # run_pipeline_test validation, changed"
-    assert changes[0].startswith("sweep 1: annulus 2") and "replaces" in changes[0]
-    assert changes[-1] == "final grid: sweep 2 changed no winner"
+    assert changes[0].startswith("sweep 1: annulus 2") and "replaces" in changes[0]  # the header's rule is skipped
+    assert changes[-1] == "final grid: sweep 2 changed no winner" and len(changes) == 2
 
 
 def test_report_and_main(tmp_path, capsys):
