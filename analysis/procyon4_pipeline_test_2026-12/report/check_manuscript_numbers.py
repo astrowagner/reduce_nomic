@@ -95,11 +95,13 @@ def prose_numbers(tex):
     Returns
     -------
     set of str
-        Numbers with at least two digits or a decimal point, taken from the text between the
-        keywords and the appendix, with Table 3, comments, URLs, labels and references to
-        sections, figures and tables left out.
+        Numbers with at least two digits or a decimal point, taken from the abstract to the
+        appendix (or, with none, to Table 3), with the keywords' concept numbers, Table 3,
+        comments, URLs, labels and references to sections, figures and tables left out.
     """
-    body = tex[tex.index(r"\section{Introduction}"):tex.index(r"\appendix")]
+    end = tex.index(r"\appendix") if r"\appendix" in tex else tex.index(r"\label{tab:curves}")
+    body = tex[tex.index(r"\begin{abstract}"):end]
+    body = re.sub(r"\\keywords\{.*?\}\}", " ", body, flags=re.S)  # UAT concept numbers
     body = re.sub(r"(?m)^%.*$", " ", body)
     body = re.sub(r"\\(url|path|label|ref|citep?|citet|includegraphics)(\[[^]]*\])*\{[^}]*\}", " ", body)
     body = re.sub(r"\\farcs|\\fdg", ".", body)

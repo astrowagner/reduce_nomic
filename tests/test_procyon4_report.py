@@ -289,3 +289,25 @@ def test_manuscript_figure_keeps_the_column_width(tmp_path):
     plt.close(fig)
     box = pypdf.PdfReader(str(out)).pages[0].mediabox
     assert abs(float(box.width) / 72 - pmf.COLUMN_W) < 0.01 and abs(float(box.height) / 72 - 3.75) < 0.01
+
+
+def test_short_report_text_has_no_names_or_discussion(tmp_path):
+    """The short report's text fills completely and carries no names, citations or discussion."""
+    import make_manuscript as mm
+    import make_short_report as msr
+    seps = np.array(SEPS)
+    idl = 1e-4 * seps ** -1.0 + 3e-5
+    settled = [12] * 14 + [11, 10, 10, 9, 8, 8, 7, 7, 7, 7, 6]
+    pi, pp = tmp_path / "idl.txt", tmp_path / "pyn.txt"
+    write_curve(pi, seps, idl, settled)
+    write_curve(pp, seps, idl * np.where(seps < 1.5, 1.4, 0.9), settled)
+    c_idl, st = pfc.read_final_curve(str(pi))
+    c_pyn, _ = pfc.read_final_curve(str(pp))
+    v = mm.values(c_idl, c_pyn, st)
+    v["COMMIT"] = " at commit abc1234"
+    tex = mm.fill(msr.TEX, v)
+    for word in ("\\author", "\\cite", "\\bibliography", "Discussion", "Wagner", "Vijayakumar", "\\email"):
+        assert word not in tex
+    abstract = tex[tex.index("\\begin{abstract}"):tex.index("\\end{abstract}")]
+    assert len(abstract.split()) < 90
+    assert "commit abc1234" in tex and "IDL port" in tex
