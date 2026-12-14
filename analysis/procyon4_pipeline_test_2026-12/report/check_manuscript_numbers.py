@@ -1,23 +1,29 @@
-"""Cross-check the numbers in the Procyon_4 manuscript against their sources.
+"""Cross-check the numbers in the Procyon_4 manuscript or short report against their sources.
 
-Two checks, both read-only:
+Three checks, all read-only:
 
-1. Every row of Table 3 in the built ``ms.tex`` (separation, annulus, both 5σ contrasts,
-   ratio and settled position angles) against the report that ``compare_final_curves.py``
-   wrote on patrick.
-2. Every number in the manuscript's text and Tables 1 and 2 against three sources: the
+1. Every row of the final-curves table in the built source (separation, annulus, both 5σ
+   contrasts, ratio and settled position angles) against the report that
+   ``compare_final_curves.py`` wrote on patrick.
+2. Every number in the text and the other tables before the appendix against four sources: the
    numbers ``make_manuscript.values`` computes from the two final curves, the project's two
-   Procyon_4 docs, and the numbers recomputed for the manuscript (``RECOMPUTED``). It prints
-   the numbers none of them holds, for a reader to account for.
+   Procyon_4 docs, the numbers recomputed for the manuscript (``RECOMPUTED``) and, with
+   ``--params``, the winning parameters.  It prints the numbers none of them holds, for a reader
+   to account for.
+3. With ``--params``, every row of the short report's winning-parameters table against the CSV
+   that ``winning_parameters.py`` wrote, read back from the source independently of the code
+   that wrote the table.
 
 Usage
 -----
-python3 -I -B check_manuscript_numbers.py MS_TEX FINAL_CURVES_REPORT IDL_PORT_CURVE PYNOMIC_CURVE DOC [DOC ...]
+python3 -I -B check_manuscript_numbers.py [--params CSV] TEX FINAL_CURVES_REPORT IDL_PORT_CURVE PYNOMIC_CURVE DOC [DOC ...]
 
 Parameters
 ----------
-MS_TEX : str
-    The built ``ms.tex``.
+--params CSV : str, optional
+    ``winning_parameters_20261214.csv``, for a source with the winning-parameters table.
+TEX : str
+    The built ``ms.tex`` or ``report.tex``.
 FINAL_CURVES_REPORT : str
     ``final_curves_20261213_072116.txt`` from patrick.
 IDL_PORT_CURVE, PYNOMIC_CURVE : str
@@ -29,8 +35,10 @@ DOC : str
 Returns
 -------
 None
-    Prints each check's result; exits 1 if a Table 3 row is missing or disagrees.
+    Prints each check's result; exits 1 if a final-curves row or a parameters row is missing or
+    disagrees.
 """
+import csv
 import os
 import re
 import sys
@@ -60,12 +68,12 @@ RECOMPUTED = {
 
 
 def table3_rows(tex):
-    """Read Table 3 from the manuscript source.
+    """Read the final-curves table from the built source.
 
     Parameters
     ----------
     tex : str
-        The built ``ms.tex``.
+        The built ``ms.tex`` or ``report.tex``.
 
     Returns
     -------
@@ -84,21 +92,45 @@ def table3_rows(tex):
     return rows
 
 
-def prose_numbers(tex):
-    """Collect the numbers of the manuscript's text and Tables 1 and 2.
+def strip_params_table(tex):
+    r"""Remove the winning-parameters table from a built source.
 
     Parameters
     ----------
     tex : str
-        The built ``ms.tex``.
+        The built source.
+
+    Returns
+    -------
+    str
+        The source without the ``deluxetable*`` holding ``\label{tab:params}``, unchanged if it
+        has none.
+    """
+    if r"\label{tab:params}" not in tex:
+        return tex
+    lab = tex.index(r"\label{tab:params}")
+    start = tex.rindex(r"\begin{deluxetable*}", 0, lab)
+    end = tex.index(r"\end{deluxetable*}", lab) + len(r"\end{deluxetable*}")
+    return tex[:start] + tex[end:]
+
+
+def prose_numbers(tex):
+    """Collect the numbers of the text and of the tables before the appendix.
+
+    Parameters
+    ----------
+    tex : str
+        The built ``ms.tex`` or ``report.tex``.
 
     Returns
     -------
     set of str
         Numbers with at least two digits or a decimal point, taken from the abstract to the
-        appendix (or, with none, to Table 3), with the keywords' concept numbers, Table 3,
-        comments, URLs, labels and references to sections, figures and tables left out.
+        appendix (or, with none, to the final-curves table), with the keywords' concept numbers,
+        the final-curves and winning-parameters tables, comments, URLs, labels and references to
+        sections, figures and tables left out.
     """
+    tex = strip_params_table(tex)
     end = tex.index(r"\appendix") if r"\appendix" in tex else tex.index(r"\label{tab:curves}")
     body = tex[tex.index(r"\begin{abstract}"):end]
     body = re.sub(r"\\keywords\{.*?\}\}", " ", body, flags=re.S)  # UAT concept numbers
@@ -113,8 +145,147 @@ def prose_numbers(tex):
     return nums
 
 
+#: The runs' names in the parameters table and their labels in the CSV.
+RUN_LABELS = {"IDL port": "idl_port", "pyNOMIC": "pynomic"}
+
+
+def params_table_rows(tex):
+    """Read the winning-parameters table back from the built source.
+
+    Parameters
+    ----------
+    tex : str
+        The built ``report.tex``.
+
+    Returns
+    -------
+    list of dict
+        One dict per row: ``run`` (the CSV's label), ``annulus``, ``trial``, ``mark`` (whether
+        the trial carries note a) and the twelve cells as text, keyed ``chops``, ``bin``,
+        ``filter``, ``angsep``, ``anglemax``, ``k_klip``, ``n_ang``, ``cut_A`` and ``cut_B``.
+        Empty if the source has no such table.
+    """
+    if r"\label{tab:params}" not in tex:
+        return []
+    lab = tex.index(r"\label{tab:params}")
+    body = tex[tex.index(r"\startdata", lab) + len(r"\startdata"):tex.index(r"\enddata", lab)]
+    rows, ann = [], None
+    for line in body.strip().splitlines():
+        cells = [c.strip() for c in line.strip().rstrip("\\").split("&")]
+        if len(cells) != 12:
+            raise ValueError("parameters row with %d cells: %r" % (len(cells), line))
+        ann = int(cells[0]) if cells[0] else ann
+        mark = r"\tablenotemark{a}" in cells[2]
+        rows.append({"run": RUN_LABELS[cells[1]], "annulus": ann,
+                     "trial": int(cells[2].replace(r"\tablenotemark{a}", "")), "mark": mark,
+                     "chops": cells[3], "bin": cells[4], "filter": cells[5], "angsep": cells[6],
+                     "anglemax": cells[7], "k_klip": cells[8], "n_ang": cells[9], "cut_A": cells[10],
+                     "cut_B": cells[11]})
+    return rows
+
+
+def check_params(tex, csv_path):
+    """Compare every row of the winning-parameters table with the CSV.
+
+    Parameters
+    ----------
+    tex : str
+        The built ``report.tex``.
+    csv_path : str
+        ``winning_parameters.py``'s CSV.
+
+    Returns
+    -------
+    n_rows : int
+        Rows read from the table.
+    bad : list of str
+        One entry per disagreement, and one per run and annulus of the CSV that the table lacks.
+    """
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        recs = {(r["run"], int(r["annulus"]), r["chop"]): r for r in csv.DictReader(f)}
+    rows = params_table_rows(tex)
+    bad = []
+
+    def near(text, value, tol=0.0051):
+        return abs(float(text) - float(value)) <= tol
+
+    seen = set()
+    for r in rows:
+        key = (r["run"], r["annulus"])
+        seen.add(key)
+        ch = {c: recs.get(key + (c,)) for c in ("A", "B")}
+        if None in ch.values():
+            bad.append("%s annulus %d: not in the CSV" % key)
+            continue
+        kept = [c for c in ("A", "B") if ch[c]["kept"] == "1"]
+        w = ch[kept[0]] if kept else ch["A"]
+        say = lambda what: bad.append("%s annulus %d: %s" % (key + (what,)))  # noqa: E731
+        if r["trial"] != int(w["trial"]) or r["mark"] != (w["changed"] == "1"):
+            say("trial %d%s, CSV %s (changed %s)" % (r["trial"], "a" if r["mark"] else "", w["trial"], w["changed"]))
+        if [c.strip() for c in r["chops"].split(",")] != kept:
+            say("chops %s, CSV %s" % (r["chops"], kept))
+        for k in ("bin", "anglemax"):
+            if int(r[k]) != round(float(w[k])):
+                say("%s %s, CSV %s" % (k, r[k], w[k]))
+        if (r["filter"] == "none") != (float(w["filter"]) <= 1) or \
+                (r["filter"] != "none" and int(r["filter"]) != round(float(w["filter"]))):
+            say("filter %s, CSV %s" % (r["filter"], w["filter"]))
+        if not near(r["angsep"], w["angsep"]):
+            say("angsep %s, CSV %s" % (r["angsep"], w["angsep"]))
+        for k in ("k_klip", "n_ang"):
+            for c, t in zip(("A", "B"), r[k].split("/")):
+                t = t.strip()
+                if (t == "--") != (c not in kept) or (t != "--" and int(t) != round(float(ch[c][k]))):
+                    say("%s %s %s, CSV %s" % (k, c, t, ch[c][k] if c in kept else "not kept"))
+        for c in ("A", "B"):
+            t = r["cut_" + c]
+            if c not in kept:
+                ok = t == "--"
+            elif ch[c]["no_cut"] == "1":
+                ok = t == "none"
+            else:
+                vals = [v.strip() for v in t.split(",")]
+                ok = len(vals) == 3 and all(near(v, ch[c][k]) for v, k in
+                                            zip(vals, ("corr_thresh", "noise_max", "coronoise_max")))
+            if not ok:
+                say("frame cut %s %r, CSV %s" % (c, t, [ch[c][k] for k in ("corr_thresh", "noise_max", "coronoise_max")]))
+    for key in sorted({(k[0], k[1]) for k in recs} - seen):
+        bad.append("%s annulus %d: missing from the table" % key)
+    return len(rows), bad
+
+
+def param_numbers(csv_path):
+    """List the winning parameters as the text may quote them.
+
+    Parameters
+    ----------
+    csv_path : str
+        ``winning_parameters.py``'s CSV.
+
+    Returns
+    -------
+    set of str
+        Each kept chop's parameters, integers as integers and the rest to two decimals, and
+        the trials of both winners and replaced search winners.
+    """
+    out = set()
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            out.update((r["trial"], r["search_trial"]))
+            if r["kept"] != "1":
+                continue
+            for k in ("bin", "filter", "anglemax", "k_klip", "n_ang"):
+                out.add("%d" % round(float(r[k])))
+            for k in ("angsep", "corr_thresh", "noise_max", "coronoise_max"):
+                out.add("%.2f" % float(r[k]))
+    return out
+
+
 def main(argv):
-    """Run both checks; see the module docstring."""
+    """Run the checks; see the module docstring."""
+    params = None
+    if argv[:1] == ["--params"]:
+        params, argv = argv[1], argv[2:]
     tex = open(argv[0], encoding="utf-8").read()
     t3, rep = table3_rows(tex), report_rows(argv[1])
     edges = (0.0, 0.70, 1.50, 2.50, 3.50, 4.50, 5.50)
@@ -129,7 +300,8 @@ def main(argv):
         if not (ann == ann_true and abs(o - o_r) <= 0.006 * o_r and abs(p - p_r) <= 0.006 * p_r
                 and abs(q - q_r) < 0.006 and n == n_o == n_p):
             bad.append((s, t3[s], rep[s]))
-    print("check 1: %d rows in Table 3, %d in the report, %d missing or differing" % (len(t3), len(rep), len(bad)))
+    print("check 1: %d rows in the final-curves table, %d in the report, %d missing or differing"
+          % (len(t3), len(rep), len(bad)))
     for b in bad:
         print("  ", b)
 
@@ -140,14 +312,24 @@ def main(argv):
     for k, t in v.items():
         if k != "ROWS":
             computed.update(n.rstrip(".") for n in re.findall(r"\d[\d,]*\.?\d*", t.replace("\\farcs", ".")))
+    from_params = param_numbers(params) if params else set()
     docs = "".join(open(p, encoding="utf-8").read() for p in argv[4:])
     docs_n = docs.replace(",", "")
     nums = prose_numbers(tex)
-    left = [n for n in sorted(nums) if n not in computed and n not in RECOMPUTED
+    left = [n for n in sorted(nums) if n not in computed and n not in RECOMPUTED and n not in from_params
             and n not in docs and n.replace(",", "") not in docs_n]
-    print("check 2: %d distinct numbers; %d from the curves, %d recomputed, the rest in the docs, except %d:"
-          % (len(nums), len(nums & computed), len((nums - computed) & set(RECOMPUTED)), len(left)), left)
-    sys.exit(1 if bad else 0)
+    print("check 2: %d distinct numbers; %d from the curves, %d recomputed, %d among the winning parameters, "
+          "the rest in the docs, except %d:"
+          % (len(nums), len(nums & computed), len((nums - computed) & set(RECOMPUTED)),
+             len((nums - computed - set(RECOMPUTED)) & from_params), len(left)), left)
+
+    bad_p = []
+    if params:
+        n_rows, bad_p = check_params(tex, params)
+        print("check 3: %d rows in the winning-parameters table, %d missing or differing" % (n_rows, len(bad_p)))
+        for b in bad_p:
+            print("  ", b)
+    sys.exit(1 if bad or bad_p else 0)
 
 
 if __name__ == "__main__":

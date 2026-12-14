@@ -2,19 +2,23 @@
 
 The short report keeps the manuscript's layout, figures and tables, written in the first
 person, but has no author names, no discussion, no references and a three-sentence abstract.
-Its numbers from the two final curves, and Table 3, come from ``make_manuscript.values``; the
-others are typed from the project's records and recomputations, which
-``check_manuscript_numbers.py`` checks.
+Its numbers from the two final curves, and the final-curves table, come from
+``make_manuscript.values``; the winning-parameters table comes from the CSV that
+``winning_parameters.py`` writes; the other numbers are typed from the project's records and
+recomputations, which ``check_manuscript_numbers.py`` checks.
 
 Usage
 -----
-python3 make_short_report.py IDL_PORT_CURVE PYNOMIC_CURVE FIG_DIR AASTEX_DIR OUT_DIR [--commit HASH]
+python3 make_short_report.py IDL_PORT_CURVE PYNOMIC_CURVE PARAMS_CSV FIG_DIR AASTEX_DIR OUT_DIR [--commit HASH]
 
 Parameters
 ----------
 IDL_PORT_CURVE, PYNOMIC_CURVE : str
     Final ``contrast_curve.txt`` of the run on the IDL port's frames and of the run on
     pyNOMIC's frames.
+PARAMS_CSV : str
+    Each annulus' winning parameters in both runs, from ``winning_parameters.py`` (runs
+    labeled ``idl_port`` and ``pynomic``).
 FIG_DIR : str
     Folder with the four PDF figures that ``plot_manuscript_figures.py`` writes.
 AASTEX_DIR : str
@@ -30,6 +34,7 @@ None
     Writes ``report.tex``, copies of the figures and class, the LaTeX log and ``report.pdf`` to
     OUT_DIR, and prints the page count and LaTeX's warnings.
 """
+import csv
 import os
 import re
 import shutil
@@ -242,6 +247,41 @@ they nearly caught up (2.74 against 3.86, from 407 and 399 trials; Figure~\ref{f
 Averaging helps pyNOMIC's frames, which points to frame-to-frame noise or jitter that binning
 suppresses. The samples at bin~4 or less are small.
 
+\subsection{Winning Parameters}\label{sec:params}
+
+Table~\ref{tab:params} gives the parameters of each annulus' winning trial, the ones the final
+images use. Both runs settled on bin~1 in annulus~1, and the IDL port's also in annuli 2 and 5
+(Section~\ref{sec:time}). All of the IDL port's winners use a 25~px high-pass and an
+\texttt{angsep} of 0, so no minimum rotation between a frame and its references; pyNOMIC's use no
+high-pass in annuli 2 and 3 and an \texttt{angsep} of at most 0.11~$\lambda/D$. In annuli 4 and 5
+both runs cap that rotation at 22\arcdeg. Frame cuts appear only in annuli 1--3; in annulus~2
+pyNOMIC's winner keeps only the frames that correlate with the median frame at 0.85 or more,
+in both chops.
+
+\begin{deluxetable*}{clrcrcccccll}
+\tabletypesize{\footnotesize}
+\tablecaption{Each Annulus' Winning Parameters after the Final Grid\label{tab:params}}
+\tablehead{\colhead{Ann.} & \colhead{Run} & \colhead{Trial} & \colhead{Chops} & \colhead{\texttt{bin}} &
+\colhead{\texttt{filter}} & \colhead{\texttt{angsep}} & \colhead{\texttt{anglemax}} &
+\colhead{\texttt{k\_klip}} & \colhead{\texttt{n\_ang}} & \colhead{Frame cut, A} & \colhead{Frame cut, B} \\
+\colhead{} & \colhead{} & \colhead{} & \colhead{} & \colhead{} & \colhead{(px)} & \colhead{($\lambda/D$)} &
+\colhead{(deg)} & \colhead{A / B} & \colhead{A / B} & \colhead{} & \colhead{}}
+\startdata
+@@PARAM_ROWS@@
+\enddata
+\tablecomments{Trials are numbered from 1 in each annulus' search. The chops share \texttt{bin},
+\texttt{filter}, \texttt{angsep} and \texttt{anglemax}, and each has its own \texttt{k\_klip},
+\texttt{n\_ang} and frame cut (-- where the winner leaves the chop out). \texttt{bin}: input frames
+per temporal bin. \texttt{filter}: width of the high-pass box. \texttt{angsep}, \texttt{anglemax}:
+the least and the most field rotation between a frame and its references, the first in
+$\lambda/D$ at the annulus' middle radius. \texttt{k\_klip}: KL modes. \texttt{n\_ang}: azimuthal
+sectors. Frame cut: the least correlation with the median frame (\texttt{corr\_thresh}), and the
+most scatter about the median frame (\texttt{noise\_max}) and near the star
+(\texttt{coronoise\_max}), these two as multiples of their mean; none is the search's no-cut
+setting (0, 3, 3), which klip-tpe records for any cut that would remove no frame.}
+\tablenotetext{a}{@@PARAM_NOTE@@}
+\end{deluxetable*}
+
 \section{Summary and Next Steps}\label{sec:summary}
 
 \begin{enumerate}
@@ -287,13 +327,121 @@ IDL port.}
 """
 
 
-def build(idl_curve, pyn_curve, fig_dir, aastex_dir, out_dir, commit=None):
+#: The runs' labels in ``winning_parameters.py``'s CSV and their names in the report, in table order.
+RUNS = (("idl_port", "IDL port"), ("pynomic", "pyNOMIC"))
+#: The runs' names as possessives, for the table's note.
+POSSESSIVE = {"IDL port": "the IDL port's", "pyNOMIC": "pyNOMIC's"}
+#: Parameters both chops of a winner share (``link_params`` of the runs).
+LINKED = ("bin", "filter", "angsep", "anglemax")
+#: The frame-cut thresholds, in the order the table gives them.
+CUTS = ("corr_thresh", "noise_max", "coronoise_max")
+
+
+def fmt_param(name, value):
+    """Format one winning parameter as the parameters table gives it.
+
+    Parameters
+    ----------
+    name : str
+        The parameter, as ``winning_parameters.PARAMS`` names it.
+    value : str or float
+        Its value.
+
+    Returns
+    -------
+    str
+        ``filter`` of 1 px or less as "none" (no high-pass); ``angsep`` of 0 as "0", else to two
+        decimals; the frame-cut thresholds to two decimals; the other parameters as integers.
+    """
+    v = float(value)
+    if name == "filter":
+        return "none" if v <= 1 else "%d" % round(v)
+    if name == "angsep":
+        return "0" if v == 0 else "%.2f" % v
+    if name in CUTS:
+        return "%.2f" % v
+    return "%d" % round(v)
+
+
+def param_rows(csv_path):
+    """Write the parameters table's rows from ``winning_parameters.py``'s CSV.
+
+    Parameters
+    ----------
+    csv_path : str
+        The CSV, one row per run, annulus and chop.
+
+    Returns
+    -------
+    rows : str
+        LaTeX rows, the IDL port's and then pyNOMIC's for each annulus.  A chop the winner leaves
+        out shows "--", a frame cut at the search's no-cut values "none", and a trial the final
+        grid chose over the search's winner carries note a.
+    note : str
+        Note a, naming the search's winners those trials replaced.
+
+    Raises
+    ------
+    ValueError
+        If a run, annulus or chop is missing, a winner keeps no chop, or its chops disagree on
+        the trial or on a linked parameter.
+    """
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        recs = list(csv.DictReader(f))
+    table = {(r["run"], int(r["annulus"]), r["chop"]): r for r in recs}
+    annuli = sorted({int(r["annulus"]) for r in recs})
+    rows, replaced = [], []
+    for a in annuli:
+        for j, (label, name) in enumerate(RUNS):
+            try:
+                ch = {c: table[(label, a, c)] for c in ("A", "B")}
+            except KeyError:
+                raise ValueError("%s annulus %d lacks a chop" % (label, a))
+            kept = [c for c in ("A", "B") if ch[c]["kept"] == "1"]
+            if not kept:
+                raise ValueError("%s annulus %d keeps no chop" % (label, a))
+            if ch["A"]["trial"] != ch["B"]["trial"]:
+                raise ValueError("%s annulus %d: the chops name different trials" % (label, a))
+            for k in LINKED:
+                if len({float(ch[c][k]) for c in kept}) != 1:
+                    raise ValueError("%s annulus %d: the chops disagree on %s" % (label, a, k))
+            first = ch[kept[0]]
+            trial = first["trial"]
+            if first["changed"] == "1":
+                trial += r"\tablenotemark{a}"
+                replaced.append("%s in %s annulus~%d" % (first["search_trial"], POSSESSIVE[name], a))
+
+            def pair(k):
+                return " / ".join(fmt_param(k, ch[c][k]) if c in kept else "--" for c in ("A", "B"))
+
+            def cut(c):
+                if c not in kept:
+                    return "--"
+                if ch[c]["no_cut"] == "1":
+                    return "none"
+                return ", ".join(fmt_param(k, ch[c][k]) for k in CUTS)
+
+            cells = ["%d" % a if j == 0 else "", name, trial, ", ".join(kept)]
+            cells += [fmt_param(k, first[k]) for k in LINKED]
+            cells += [pair("k_klip"), pair("n_ang"), cut("A"), cut("B")]
+            rows.append(" & ".join(cells) + r" \\")
+    if len(replaced) > 1:
+        listed = ", ".join(replaced[:-1]) + " and " + replaced[-1]
+    else:
+        listed = "".join(replaced)
+    note = "A validation trial that the final grid chose over the search's winner, trial %s." % listed
+    return "\n".join(rows), note
+
+
+def build(idl_curve, pyn_curve, params_csv, fig_dir, aastex_dir, out_dir, commit=None):
     """Write the short report's source and build its PDF.
 
     Parameters
     ----------
     idl_curve, pyn_curve : str
         The two final ``contrast_curve.txt`` files.
+    params_csv : str
+        Each annulus' winning parameters, from ``winning_parameters.py``.
     fig_dir : str
         Folder with the four figure PDFs.
     aastex_dir : str
@@ -320,6 +468,7 @@ def build(idl_curve, pyn_curve, fig_dir, aastex_dir, out_dir, commit=None):
         raise ValueError("the two curves settled different position angles")
     v = values(c_idl, c_pyn, settled)
     v["COMMIT"] = " at commit %s" % commit if commit else ""
+    v["PARAM_ROWS"], v["PARAM_NOTE"] = param_rows(params_csv)
     tex = fill(TEX, v)
     if re.search(r"\\author|\\cite|Wagner|Vijayakumar", tex):
         raise ValueError("the short report must carry no names or citations")
@@ -345,7 +494,7 @@ def main(argv=None):
     Parameters
     ----------
     argv : list of str, optional
-        IDL_PORT_CURVE, PYNOMIC_CURVE, FIG_DIR, AASTEX_DIR, OUT_DIR and an optional
+        IDL_PORT_CURVE, PYNOMIC_CURVE, PARAMS_CSV, FIG_DIR, AASTEX_DIR, OUT_DIR and an optional
         ``--commit HASH``; defaults to ``sys.argv[1:]``.
 
     Returns
@@ -359,7 +508,7 @@ def main(argv=None):
         i = argv.index("--commit")
         commit = argv[i + 1]
         del argv[i:i + 2]
-    if len(argv) != 5:
+    if len(argv) != 6:
         sys.exit(__doc__)
     pages, warnings = build(*argv, commit=commit)
     print("report.pdf: %d pages; %d warnings" % (pages, len(warnings)))
