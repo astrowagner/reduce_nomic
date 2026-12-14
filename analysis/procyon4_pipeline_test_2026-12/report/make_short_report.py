@@ -258,18 +258,20 @@ both runs cap that rotation at 22\arcdeg. Frame cuts appear only in annuli 1--3;
 pyNOMIC's winner keeps only the frames that correlate with the median frame at 0.85 or more,
 in both chops.
 
-\begin{deluxetable*}{clrcrcccccll}
+\begin{deluxetable*}{cclrcrcccccll}
 \tabletypesize{\footnotesize}
+\tabcolsep=0.045in
 \tablecaption{Each Annulus' Winning Parameters after the Final Grid\label{tab:params}}
-\tablehead{\colhead{Ann.} & \colhead{Run} & \colhead{Trial} & \colhead{Chops} & \colhead{\texttt{bin}} &
-\colhead{\texttt{filter}} & \colhead{\texttt{angsep}} & \colhead{\texttt{anglemax}} &
+\tablehead{\colhead{Ann.} & \colhead{Radii} & \colhead{Run} & \colhead{Trial} & \colhead{Chops} &
+\colhead{\texttt{bin}} & \colhead{\texttt{filter}} & \colhead{\texttt{angsep}} & \colhead{\texttt{anglemax}} &
 \colhead{\texttt{k\_klip}} & \colhead{\texttt{n\_ang}} & \colhead{Frame cut, A} & \colhead{Frame cut, B} \\
-\colhead{} & \colhead{} & \colhead{} & \colhead{} & \colhead{} & \colhead{(px)} & \colhead{($\lambda/D$)} &
-\colhead{(deg)} & \colhead{A / B} & \colhead{A / B} & \colhead{} & \colhead{}}
+\colhead{} & \colhead{(px)} & \colhead{} & \colhead{} & \colhead{} & \colhead{} & \colhead{(px)} &
+\colhead{($\lambda/D$)} & \colhead{(deg)} & \colhead{A / B} & \colhead{A / B} & \colhead{} & \colhead{}}
 \startdata
 @@PARAM_ROWS@@
 \enddata
-\tablecomments{Trials are numbered from 1 in each annulus' search. The chops share \texttt{bin},
+\tablecomments{Radii: the annulus' inner and outer edge, in pixels of 0\farcs0179. Trials are
+numbered from 1 in each annulus' search. The chops share \texttt{bin},
 \texttt{filter}, \texttt{angsep} and \texttt{anglemax}, and each has its own \texttt{k\_klip},
 \texttt{n\_ang} and frame cut (-- where the winner leaves the chop out). \texttt{bin}: input frames
 per temporal bin. \texttt{filter}: width of the high-pass box. \texttt{angsep}, \texttt{anglemax}:
@@ -337,6 +339,24 @@ LINKED = ("bin", "filter", "angsep", "anglemax")
 CUTS = ("corr_thresh", "noise_max", "coronoise_max")
 
 
+def fmt_radius(value):
+    """Format an annulus edge as the parameters table gives it.
+
+    Parameters
+    ----------
+    value : str or float
+        The edge, in pixels.
+
+    Returns
+    -------
+    str
+        "0" for the star's position, else the edge to two decimals, as ``run_setup.txt`` gives
+        the edges.
+    """
+    v = float(value)
+    return "0" if v == 0 else "%.2f" % v
+
+
 def fmt_param(name, value):
     """Format one winning parameter as the parameters table gives it.
 
@@ -374,17 +394,17 @@ def param_rows(csv_path):
     Returns
     -------
     rows : str
-        LaTeX rows, the IDL port's and then pyNOMIC's for each annulus.  A chop the winner leaves
-        out shows "--", a frame cut at the search's no-cut values "none", and a trial the final
-        grid chose over the search's winner carries note a.
+        LaTeX rows, the IDL port's and then pyNOMIC's for each annulus, the annulus and its radii
+        on the first.  A chop the winner leaves out shows "--", a frame cut at the search's no-cut
+        values "none", and a trial the final grid chose over the search's winner carries note a.
     note : str
         Note a, naming the search's winners those trials replaced.
 
     Raises
     ------
     ValueError
-        If a run, annulus or chop is missing, a winner keeps no chop, or its chops disagree on
-        the trial or on a linked parameter.
+        If a run, annulus or chop is missing, a winner keeps no chop, its chops disagree on the
+        trial or on a linked parameter, or the runs disagree on an annulus' radii.
     """
     with open(csv_path, newline="", encoding="utf-8") as f:
         recs = list(csv.DictReader(f))
@@ -392,6 +412,11 @@ def param_rows(csv_path):
     annuli = sorted({int(r["annulus"]) for r in recs})
     rows, replaced = [], []
     for a in annuli:
+        radii = {(table[(label, a, c)]["inner_px"], table[(label, a, c)]["outer_px"])
+                 for label, _ in RUNS for c in ("A", "B") if (label, a, c) in table}
+        if len(radii) != 1:
+            raise ValueError("annulus %d: the runs give different radii %s" % (a, sorted(radii)))
+        inner, outer = radii.pop()
         for j, (label, name) in enumerate(RUNS):
             try:
                 ch = {c: table[(label, a, c)] for c in ("A", "B")}
@@ -421,7 +446,8 @@ def param_rows(csv_path):
                     return "none"
                 return ", ".join(fmt_param(k, ch[c][k]) for k in CUTS)
 
-            cells = ["%d" % a if j == 0 else "", name, trial, ", ".join(kept)]
+            cells = ["%d" % a if j == 0 else "", "%s--%s" % (fmt_radius(inner), fmt_radius(outer)) if j == 0 else "",
+                     name, trial, ", ".join(kept)]
             cells += [fmt_param(k, first[k]) for k in LINKED]
             cells += [pair("k_klip"), pair("n_ang"), cut("A"), cut("B")]
             rows.append(" & ".join(cells) + r" \\")

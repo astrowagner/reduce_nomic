@@ -5,7 +5,9 @@ trial's chops and per-chop parameters four more times, in files written at diffe
 final grid's ``final_grid/election.json``, the search's ``results.jsonl``, the stitch's
 ``klip_stitched_params.txt`` and the trial's own ``annulusNN/evalNNNN_setup.txt``.  This script
 reads the winner from each, requires every record to agree, and writes one CSV row per run,
-annulus and partition (chop).
+annulus and partition (chop).  It also gives each annulus' inner and outer radius in pixels, from
+``run_setup.txt``'s ``ann_edges``, checked against the election's tile, the stitch's record and
+the setup file.
 
 Usage
 -----
@@ -53,8 +55,8 @@ PARAMS = ("bin", "filter", "angsep", "anglemax", "k_klip", "n_ang", "corr_thresh
 LINKED = ("bin", "filter", "angsep", "anglemax")
 #: Partitions of the Procyon_4 sets and the chop each holds.
 CHOPS = {"left_A": "A", "left_B": "B"}
-FIELDS = ("run", "annulus", "trial", "kind", "search_trial", "changed", "partition", "chop", "kept") \
-    + PARAMS + ("no_cut", "records")
+FIELDS = ("run", "annulus", "inner_px", "outer_px", "trial", "kind", "search_trial", "changed", "partition",
+          "chop", "kept") + PARAMS + ("no_cut", "records")
 
 
 def printed_match(value, text):
@@ -134,7 +136,8 @@ def read_election(path):
         Annulus (from 1) to ``index`` (the winner's 0-based evaluation index), ``kind`` ("winner"
         for the search's own winner, "validation" for another validation trial),
         ``start_index`` (the search's winner, where the final grid started), ``changed`` and
-        ``config`` (the winner's ``params``, ``per_partition`` and ``selected``).
+        ``config`` (the winner's ``params``, ``per_partition`` and ``selected``) and ``tile_px``
+        (the annulus' inner and outer radius in pixels, or None if not recorded).
     """
     with open(path, encoding="utf-8") as f:
         e = json.load(f)
@@ -143,7 +146,7 @@ def read_election(path):
         w = rec["winner"]
         out[int(a)] = {"index": int(w["eval_index"]), "kind": w["kind"],
                        "start_index": int(rec["start"]["eval_index"]), "changed": bool(rec["changed"]),
-                       "config": w["config"]}
+                       "config": w["config"], "tile_px": rec.get("tile_px")}
     return out
 
 
@@ -208,8 +211,9 @@ def read_stitched_params(path):
     Returns
     -------
     dict of int to dict
-        Annulus (from 1) to ``partitions`` (list of the kept partitions) and ``per_partition``
-        (partition to its printed parameters, as text).
+        Annulus (from 1) to ``partitions`` (list of the kept partitions), ``inner_px`` and
+        ``outer_px`` (the annulus' radii as printed) and ``per_partition`` (partition to its printed
+        parameters, as text).
     """
     with open(path, encoding="utf-8") as f:
         lines = f.read().splitlines()
@@ -217,7 +221,8 @@ def read_stitched_params(path):
     per = next(i for i, l in enumerate(lines) if l.split()[:2] == ["ann", "partition"])
     out = {}
     for row in read_table_block(lines, top):
-        out[int(row["ann"])] = {"partitions": row["partitions"].split(","), "per_partition": {}}
+        out[int(row["ann"])] = {"partitions": row["partitions"].split(","), "inner_px": row["inner_px"],
+                                "outer_px": row["outer_px"], "per_partition": {}}
     for row in read_table_block(lines, per):
         out[int(row["ann"])]["per_partition"][row["partition"]] = row
     return out
@@ -239,6 +244,8 @@ def read_setup_file(path):
         The partitions the trial keeps (its ``nights`` line).
     per_partition : dict of str to dict of str to str
         Each kept partition's printed parameters, as text.
+    radii : list of str
+        The annulus' inner and outer radius as printed on the ``inrad/outrad`` line, in pixels.
     """
     with open(path, encoding="utf-8") as f:
         lines = f.read().splitlines()
@@ -249,8 +256,35 @@ def read_setup_file(path):
             head.setdefault(k.strip(), v.strip())
     hdr = next(i for i, l in enumerate(lines) if l.split()[:2] == ["partition", "k_klip"])
     rows = read_table_block(lines, hdr)
+    radii = re.findall(r"[-\d.]+", head.get("inrad/outrad", ""))[:2]
     return int(head["step"]), [p for p in re.split(r"[,\s]+", head["nights"]) if p], \
-        {r["partition"]: r for r in rows}
+        {r["partition"]: r for r in rows}, radii
+
+
+def read_ann_edges(path):
+    """Read the annulus edges of a run.
+
+    Parameters
+    ----------
+    path : str
+        ``run_setup.txt``.
+
+    Returns
+    -------
+    list of float
+        The edges in pixels, from the ``ann_edges`` line; annulus a (from 1) runs from edge a - 1
+        to edge a.
+
+    Raises
+    ------
+    ValueError
+        If the file has no ``ann_edges`` line.
+    """
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.split(":")[0].strip() == "ann_edges":
+                return [float(v) for v in re.findall(r"[-\d.]+", line.partition(":")[2])]
+    raise ValueError("no ann_edges in %s" % path)
 
 
 def read_cut_bounds(path):
@@ -329,6 +363,7 @@ def run_winners(label, run_dir, shown=None):
     election = read_election(os.path.join(fg, "election.json"))
     stitched = read_stitched_params(os.path.join(run_dir, "klip_stitched_params.txt"))
     bounds = read_cut_bounds(os.path.join(run_dir, "run_setup.txt"))
+    edges = read_ann_edges(os.path.join(run_dir, "run_setup.txt"))
     wanted = {(a - 1, i) for a, i in winners.items()}
     records = read_results_records(os.path.join(run_dir, "results.jsonl"), wanted)
     rows, report, problems = [], ["run %s: %s" % (label, shown or run_dir)], 0
@@ -348,6 +383,11 @@ def run_winners(label, run_dir, shown=None):
             bad("annulus %d: winners.txt index %d, election.json %d" % (a, idx, el["index"]))
         cfg = el["config"]
         sel, per = list(cfg["selected"]), cfg["per_partition"]
+        inner, outer = (edges[a - 1], edges[a]) if a < len(edges) else (float("nan"), float("nan"))
+        if not a < len(edges):
+            bad("annulus %d has no edges in run_setup.txt" % a)
+        if el["tile_px"] is not None and not (same(el["tile_px"][0], inner) and same(el["tile_px"][1], outer)):
+            bad("annulus %d: election.json tile %s, ann_edges %s-%s" % (a, el["tile_px"], inner, outer))
         recs = records.get((a - 1, idx), [])
         if not recs:
             bad("annulus %d: no results.jsonl record of index %d" % (a, idx))
@@ -374,6 +414,9 @@ def run_winners(label, run_dir, shown=None):
         else:
             if st["partitions"] != sel:
                 bad("annulus %d: klip_stitched_params.txt keeps %s, election.json %s" % (a, st["partitions"], sel))
+            if not (printed_match(inner, st["inner_px"]) and printed_match(outer, st["outer_px"])):
+                bad("annulus %d: klip_stitched_params.txt radii %s-%s, ann_edges %s-%s"
+                    % (a, st["inner_px"], st["outer_px"], inner, outer))
             for p in sel:
                 row = st["per_partition"].get(p)
                 if row is None:
@@ -386,7 +429,9 @@ def run_winners(label, run_dir, shown=None):
         if sp is None:
             bad("annulus %d: no setup file of trial %d" % (a, idx + 1))
         else:
-            step, parts, rows_s = read_setup_file(sp)
+            step, parts, rows_s, radii = read_setup_file(sp)
+            if len(radii) != 2 or not (printed_match(inner, radii[0]) and printed_match(outer, radii[1])):
+                bad("annulus %d: %s radii %s, ann_edges %s-%s" % (a, os.path.basename(sp), radii, inner, outer))
             if step != idx + 1:
                 bad("annulus %d: %s is step %d" % (a, os.path.basename(sp), step))
             if parts != sel:
@@ -401,9 +446,9 @@ def run_winners(label, run_dir, shown=None):
                         bad("annulus %d %s %s: %s %s, election.json %r" % (a, p, k, os.path.basename(sp), row[k], per[p][k]))
         changed = "; the final grid replaced the search's winner, trial %d" % (el["start_index"] + 1) \
             if el["changed"] else ""
-        report.append("  annulus %d: trial %d (%s%s), chops %s; compared winners.txt, election.json, "
-                      "%d results.jsonl record(s), klip_stitched_params.txt and %s"
-                      % (a, idx + 1, el["kind"], changed, " + ".join(CHOPS.get(p, p) for p in sel),
+        report.append("  annulus %d (%g-%g px): trial %d (%s%s), chops %s; compared winners.txt, "
+                      "election.json, %d results.jsonl record(s), klip_stitched_params.txt and %s"
+                      % (a, inner, outer, idx + 1, el["kind"], changed, " + ".join(CHOPS.get(p, p) for p in sel),
                          len(recs), os.path.basename(sp) if sp else "no setup file"))
         for p in sorted(per):
             v = per[p]
@@ -413,7 +458,8 @@ def run_winners(label, run_dir, shown=None):
             if kept and all(k in b for k in ("corr_thresh", "noise_max", "coronoise_max")):
                 no_cut = int(same(v["corr_thresh"], b["corr_thresh"][0]) and same(v["noise_max"], b["noise_max"][1])
                              and same(v["coronoise_max"], b["coronoise_max"][1]))
-            rows.append(dict({"run": label, "annulus": a, "trial": idx + 1, "kind": el["kind"],
+            rows.append(dict({"run": label, "annulus": a, "inner_px": inner, "outer_px": outer,
+                              "trial": idx + 1, "kind": el["kind"],
                               "search_trial": el["start_index"] + 1, "changed": int(el["changed"]),
                               "partition": p, "chop": CHOPS.get(p, p), "kept": int(kept),
                               "no_cut": no_cut, "records": len(recs)},

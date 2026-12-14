@@ -336,6 +336,8 @@ WINNERS = {
 
 PARAM_ORDER = ("k_klip", "bin", "n_ang", "filter", "angsep", "anglemax", "corr_thresh", "noise_max",
                "coronoise_max")
+#: The synthetic run's annulus edges, pixels.
+EDGES = [0.0, 39.11, 83.8]
 
 
 def write_run(run_dir, winners=WINNERS):
@@ -355,7 +357,7 @@ def write_run(run_dir, winners=WINNERS):
         Writes ``final_grid/winners.txt``, ``final_grid/election.json``, ``results.jsonl`` (the
         annulus-2 winner logged twice, as a resumed run logs it), ``klip_stitched_params.txt``,
         each winner's ``annulusNN/evalNNNN_setup.txt`` and ``run_setup.txt``, in klip-tpe's
-        layouts.
+        layouts, with the annulus edges of :data:`EDGES`.
     """
     import json
     (run_dir / "final_grid").mkdir(parents=True)
@@ -366,7 +368,7 @@ def write_run(run_dir, winners=WINNERS):
         cfg = {"params": dict(per[sel[0]]), "per_partition": per, "selected": sel}
         elect[str(a)] = {"start": {"run": "run", "kind": "winner", "eval_index": start, "config": cfg},
                          "winner": {"run": "run", "kind": kind, "eval_index": idx, "config": cfg},
-                         "changed": idx != start}
+                         "changed": idx != start, "tile_px": [EDGES[a - 1], EDGES[a]]}
         rec = {"annulus": a - 1, "index": idx, "phase": "tpe", "config": cfg,
                "k_used": {p: per[p]["k_klip"] for p in sel}, "score": 1.0}
         recs += [rec] * (2 if a == 2 else 1)
@@ -375,6 +377,7 @@ def write_run(run_dir, winners=WINNERS):
         d.mkdir()
         setup = ["# KLIP-TPE step setup -- 2026-12-11T14:48:09  (klip_tpe 0.1.0)\n", "phase         : eval\n",
                  "annulus       : %d\n" % a, "step          : %d\n" % (idx + 1), "k_klip        : 18\n",
+                 "inrad/outrad  : %.1f / %.1f px\n" % (EDGES[a - 1], EDGES[a]),
                  "nights        : %s\n" % ",".join(sel), "per-partition k*: x\n",
                  "# injected sources:  rho_arcsec   PA_deg     contrast\n", "       0.420      308.63     5.000E-04\n",
                  "# PER-PARTITION block\n", "   partition" + "".join("%15s" % k for k in PARAM_ORDER) + "\n"]
@@ -389,14 +392,14 @@ def write_run(run_dir, winners=WINNERS):
     for a, (idx, kind, start, sel, per) in winners.items():
         p0 = per[sel[0]]
         top.append("%4d %9.2f %9.2f %7.6g %8.6g %8.6g %8.6g %10.6g %10.6g %10.6g %10.6g %10.6g %10.3f %6d %11.3E  %s\n"
-                   % (a, 0, 39.11, p0["k_klip"], p0["bin"], p0["n_ang"], p0["filter"], p0["angsep"], p0["anglemax"],
+                   % (a, EDGES[a - 1], EDGES[a], p0["k_klip"], p0["bin"], p0["n_ang"], p0["filter"], p0["angsep"], p0["anglemax"],
                       p0["corr_thresh"], p0["noise_max"], p0["coronoise_max"], 10.0, 1, 5e-4, ",".join(sel)))
         blk += ["%4d %11s" % (a, p) + "".join("%15.6g" % per[p][k] for k in PARAM_ORDER) + "\n" for p in sel]
     (run_dir / "klip_stitched_params.txt").write_text(
         "# Per-annulus optimal parameters used for klip_stitched.fits\n# klip_tpe 0.1.0\n" + "".join(top)
         + "\n# per-partition blocks (one row per annulus x selected partition)\n" + "".join(blk))
     bounds = {"corr_thresh": (0.0, 1.0), "noise_max": (0.3, 3.0), "coronoise_max": (0.3, 3.0)}
-    rs = ["# searched parameters  (name: [lo, hi]  kind  grid/choices)\n"]
+    rs = ["ann_edges          : %s\n" % EDGES, "# searched parameters  (name: [lo, hi]  kind  grid/choices)\n"]
     rs += ["  %s_%s: [%.3f, %.3f]  float\n" % (k, p, lo, hi) for p in ("left_A", "left_B")
            for k, (lo, hi) in bounds.items()]
     (run_dir / "run_setup.txt").write_text("".join(rs))
@@ -415,6 +418,7 @@ def test_winning_parameters_reads_a_run_and_checks_every_record(tmp_path):
     assert a1a["kept"] == 0 and a1a["no_cut"] == ""
     assert by[(2, "A")]["no_cut"] == 1 and by[(2, "B")]["no_cut"] == 0 and by[(2, "A")]["records"] == 2
     assert by[(2, "B")]["angsep"] == 0.03993651 and by[(2, "B")]["changed"] == 0
+    assert (a1b["inner_px"], a1b["outer_px"], by[(2, "A")]["inner_px"], by[(2, "A")]["outer_px"]) == (0.0, 39.11, 39.11, 83.8)
 
 
 def test_winning_parameters_flags_a_disagreement_and_refuses_to_overwrite(tmp_path):
@@ -475,9 +479,10 @@ def test_parameters_table_follows_the_csv_and_reads_back(tmp_path):
     rows, note = msr.param_rows(str(params_csv(tmp_path)))
     lines = rows.splitlines()
     assert len(lines) == 4
-    assert lines[0] == ("1 & IDL port & 10\\tablenotemark{a} & B & 1 & 25 & 0 & 79 & -- / 35 & -- / 1 & -- & "
-                        "0.08, 1.87, 2.58 \\\\")
-    assert lines[3] == (" & pyNOMIC & 3 & A, B & 16 & none & 0.04 & 51 & 19 / 9 & 1 / 3 & none & "
+    assert lines[0] == ("1 & 0--39.11 & IDL port & 10\\tablenotemark{a} & B & 1 & 25 & 0 & 79 & -- / 35 & "
+                        "-- / 1 & -- & 0.08, 1.87, 2.58 \\\\")
+    assert lines[2].startswith("2 & 39.11--83.80 & IDL port & 3 & A, B & 16")
+    assert lines[3] == (" &  & pyNOMIC & 3 & A, B & 16 & none & 0.04 & 51 & 19 / 9 & 1 / 3 & none & "
                         "0.86, 1.19, 3.00 \\\\")
     assert note == ("A validation trial that the final grid chose over the search's winner, trial 5 in the IDL "
                     "port's annulus~1 and 5 in pyNOMIC's annulus~1.")
@@ -486,6 +491,8 @@ def test_parameters_table_follows_the_csv_and_reads_back(tmp_path):
     assert n == 4 and bad == []
     n, bad = cmn.check_params(tex.replace("0.08, 1.87", "0.09, 1.87", 1), str(tmp_path / "params.csv"))
     assert len(bad) == 1 and "frame cut B" in bad[0]
+    n, bad = cmn.check_params(tex.replace("39.11--83.80", "39.11--83.90", 1), str(tmp_path / "params.csv"))
+    assert len(bad) == 2 and all("radii" in b for b in bad)
     assert "0.86" in cmn.param_numbers(str(tmp_path / "params.csv"))
 
 
@@ -496,3 +503,14 @@ def test_parameter_formats():
     assert msr.fmt_param("filter", "25") == "25" and msr.fmt_param("angsep", "0.0") == "0"
     assert msr.fmt_param("angsep", 0.10593845) == "0.11" and msr.fmt_param("noise_max", "3.0") == "3.00"
     assert msr.fmt_param("anglemax", "79") == "79" and msr.fmt_param("k_klip", 35) == "35"
+    assert msr.fmt_radius("0.0") == "0" and msr.fmt_radius(83.8) == "83.80" and msr.fmt_radius("307.26") == "307.26"
+
+
+def test_winning_parameters_checks_the_annulus_radii(tmp_path):
+    """An annulus edge that one record gives differently is reported."""
+    import winning_parameters as wp
+    write_run(tmp_path / "run")
+    p = tmp_path / "run" / "annulus02" / "eval0003_setup.txt"
+    p.write_text(p.read_text().replace("39.1 / 83.8 px", "39.1 / 85.0 px"))
+    rows, report, problems = wp.run_winners("idl_port", str(tmp_path / "run"))
+    assert problems == 1 and any("eval0003_setup.txt radii" in l for l in report)

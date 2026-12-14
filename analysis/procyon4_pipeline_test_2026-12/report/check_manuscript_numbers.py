@@ -160,27 +160,29 @@ def params_table_rows(tex):
     Returns
     -------
     list of dict
-        One dict per row: ``run`` (the CSV's label), ``annulus``, ``trial``, ``mark`` (whether
-        the trial carries note a) and the twelve cells as text, keyed ``chops``, ``bin``,
-        ``filter``, ``angsep``, ``anglemax``, ``k_klip``, ``n_ang``, ``cut_A`` and ``cut_B``.
-        Empty if the source has no such table.
+        One dict per row: ``run`` (the CSV's label), ``annulus``, ``radii`` (the annulus' radii
+        cell, carried to the row under it), ``trial``, ``mark`` (whether the trial carries note a)
+        and the other cells as text, keyed ``chops``, ``bin``, ``filter``, ``angsep``,
+        ``anglemax``, ``k_klip``, ``n_ang``, ``cut_A`` and ``cut_B``.  Empty if the source has no
+        such table.
     """
     if r"\label{tab:params}" not in tex:
         return []
     lab = tex.index(r"\label{tab:params}")
     body = tex[tex.index(r"\startdata", lab) + len(r"\startdata"):tex.index(r"\enddata", lab)]
-    rows, ann = [], None
+    rows, ann, radii = [], None, None
     for line in body.strip().splitlines():
         cells = [c.strip() for c in line.strip().rstrip("\\").split("&")]
-        if len(cells) != 12:
+        if len(cells) != 13:
             raise ValueError("parameters row with %d cells: %r" % (len(cells), line))
         ann = int(cells[0]) if cells[0] else ann
-        mark = r"\tablenotemark{a}" in cells[2]
-        rows.append({"run": RUN_LABELS[cells[1]], "annulus": ann,
-                     "trial": int(cells[2].replace(r"\tablenotemark{a}", "")), "mark": mark,
-                     "chops": cells[3], "bin": cells[4], "filter": cells[5], "angsep": cells[6],
-                     "anglemax": cells[7], "k_klip": cells[8], "n_ang": cells[9], "cut_A": cells[10],
-                     "cut_B": cells[11]})
+        radii = cells[1] if cells[1] else radii
+        mark = r"\tablenotemark{a}" in cells[3]
+        rows.append({"run": RUN_LABELS[cells[2]], "annulus": ann, "radii": radii,
+                     "trial": int(cells[3].replace(r"\tablenotemark{a}", "")), "mark": mark,
+                     "chops": cells[4], "bin": cells[5], "filter": cells[6], "angsep": cells[7],
+                     "anglemax": cells[8], "k_klip": cells[9], "n_ang": cells[10], "cut_A": cells[11],
+                     "cut_B": cells[12]})
     return rows
 
 
@@ -220,6 +222,9 @@ def check_params(tex, csv_path):
         kept = [c for c in ("A", "B") if ch[c]["kept"] == "1"]
         w = ch[kept[0]] if kept else ch["A"]
         say = lambda what: bad.append("%s annulus %d: %s" % (key + (what,)))  # noqa: E731
+        lo, _, hi = (r["radii"] or "").partition("--")
+        if not (lo and hi and near(lo, w["inner_px"], 0.0051) and near(hi, w["outer_px"], 0.0051)):
+            say("radii %s, CSV %s-%s" % (r["radii"], w["inner_px"], w["outer_px"]))
         if r["trial"] != int(w["trial"]) or r["mark"] != (w["changed"] == "1"):
             say("trial %d%s, CSV %s (changed %s)" % (r["trial"], "a" if r["mark"] else "", w["trial"], w["changed"]))
         if [c.strip() for c in r["chops"].split(",")] != kept:
@@ -265,13 +270,13 @@ def param_numbers(csv_path):
     Returns
     -------
     set of str
-        Each kept chop's parameters, integers as integers and the rest to two decimals, and
-        the trials of both winners and replaced search winners.
+        Each kept chop's parameters, integers as integers and the rest to two decimals, the
+        trials of both winners and replaced search winners, and the annulus radii to two decimals.
     """
     out = set()
     with open(csv_path, newline="", encoding="utf-8") as f:
         for r in csv.DictReader(f):
-            out.update((r["trial"], r["search_trial"]))
+            out.update((r["trial"], r["search_trial"], "%.2f" % float(r["inner_px"]), "%.2f" % float(r["outer_px"])))
             if r["kept"] != "1":
                 continue
             for k in ("bin", "filter", "anglemax", "k_klip", "n_ang"):
