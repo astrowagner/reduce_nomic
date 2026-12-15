@@ -148,3 +148,17 @@ def test_cut_window_keeps_the_center_and_refuses_parity():
     assert cut_inputs.cut_window(660, 430) == 115
     with pytest.raises(ValueError):
         cut_inputs.cut_window(660, 431)
+
+
+def test_band_floor_sees_a_ring_the_ring_apertures_do_not():
+    """A purely radial pattern leaves the aperture ring flat but spreads the band's pixels."""
+    import ring_band_floor as rbf
+    yy, xx = np.mgrid[0:rbf.SIZE, 0:rbf.SIZE]
+    r = np.hypot(xx - rbf.STAR, yy - rbf.STAR)
+    img = np.sin(2 * np.pi * r / 26.0)
+    sr, sb = rbf.sigmas(img, 110.0)
+    assert sr < 0.05 * sb
+    rng = np.random.default_rng(4)
+    noise = rbf.matched_filter(rng.normal(size=(rbf.SIZE, rbf.SIZE)))
+    sr2, sb2 = rbf.sigmas(noise, 110.0)
+    assert 0.5 < sb2 / sr2 < 2.0
