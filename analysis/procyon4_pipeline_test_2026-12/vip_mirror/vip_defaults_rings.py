@@ -3,22 +3,28 @@
 Vivek reduced his frames with VIP's defaults and sees no rings, where the runs' parameters (and the mirror
 test's VIP reductions with them) do.  This reduces one chop of the mirror test's 300 px cuts (388 frames,
 no binning) with VIP 2.1.2 and measures, over 1.5-2.5", the ring rms (the rms of the azimuthal mean in 1 px
-rings about the star) and the robust standard deviation of the pixels.  Variants:
+rings about the star) and the robust standard deviation of the pixels.  Variants, in the order run:
 
-* ``annular_defaults``: ``pca_annular`` with its defaults (``ncomp`` 1, ``asize`` 4 px, ``fwhm`` 4 px,
-  ``delta_rot`` (0.1, 1), ``n_segments`` 1, ``scaling`` None, ``max_frames_lib`` 200, median combination);
-* ``annular_k20``: the same with ``ncomp`` 20, about the KL modes of the runs' winners at 1.5-2.5";
-* ``annular_hp25``: the same after a 25 px box high-pass of each frame, as the IDL port winners' filter;
-* ``annular_temp_mean``: the same with ``scaling='temp-mean'``;
-* ``fullframe_defaults``: full-frame ``pca`` with its defaults (``ncomp`` 1, median combination).
+* ``annular_defaults``: ``pca_annular`` with its defaults (``ncomp`` 1, ``asize`` 4 px, ``radius_int`` 0,
+  ``fwhm`` 4 px, ``delta_rot`` (0.1, 1), ``n_segments`` 1, ``scaling`` None, ``max_frames_lib`` 200, median
+  combination);
+* ``fullframe_defaults``: full-frame ``pca`` with its defaults (``ncomp`` 1, no central mask, median
+  combination);
+* ``annular_k20``: ``annular_defaults`` with ``ncomp`` 20, about the KL modes of the runs' winners at 1.5-2.5";
+* ``annular_temp_mean``: ``annular_defaults`` with ``scaling='temp-mean'``;
+* ``annular_hp25``: ``annular_defaults`` after a 25 px box high-pass of each frame, as the IDL port winners'
+  filter.
 
-Every variant derotates about the star (``cxy``) and starts its annuli at 80 px (``radius_int``), which
-leaves the annuli measured unchanged and skips those inside.
+As with VIP's defaults, no center is given: VIP takes (150, 150) of the 300 px cut, 0.7 px from the star at
+(149.5, 149.5), and derotates with its FFT rotation.  The rings are measured about the star.  The annular
+variants take ``svd_mode='eigen'`` in place of the default ``'lapack'``: the same modes to rounding, about
+5 times faster here.
 
 Usage
 -----
 VIP_PYTHON vip_defaults_rings.py INPUT_DIR OUT_DIR [--sets pyNOMIC,IDL_port] [--chops A]
-    [--variants annular_defaults,annular_k20,annular_hp25,annular_temp_mean,fullframe_defaults]
+    [--variants annular_defaults,fullframe_defaults,annular_k20,annular_temp_mean,annular_hp25]
+    [--nproc 2]
 
 Parameters
 ----------
@@ -33,14 +39,16 @@ OUT_DIR : str
     Chops, each reduced alone.
 --variants : str, default all five
     Variants, from the list above.
+--nproc : int, default 2
+    Processes for ``pca_annular``.
 
 Returns
 -------
 None
     Writes to OUT_DIR ``<set>_chop<C>_<variant>.fits`` (the final image, float32), ``summary.txt`` (per set,
     chop and variant: ring rms and robust standard deviation over 1.5-2.5" with 2 px left off each edge, in
-    units of the stellar peak, their ratio, and the seconds the reduction took), ``versions.txt`` and
-    ``command.txt``.  Prints each summary line.
+    units of the stellar peak, their ratio, and the seconds the reduction took; rewritten after each
+    reduction), ``versions.txt`` and ``command.txt``.  Prints each summary line.
 """
 import argparse
 import os
@@ -57,12 +65,10 @@ import mirror_rings as mr  # noqa: E402
 
 #: The annulus measured, px (1.50-2.50").
 R_IN, R_OUT = 83.80, 139.66
-#: First radius reduced, px.
-RADIUS_INT = 80
 #: Width of the box high-pass, px.
 HP_BOX = 25
-#: Variants, in order.
-VARIANTS = ("annular_defaults", "annular_k20", "annular_hp25", "annular_temp_mean", "fullframe_defaults")
+#: Variants, in the order run.
+VARIANTS = ("annular_defaults", "fullframe_defaults", "annular_k20", "annular_temp_mean", "annular_hp25")
 
 
 def highpass_box(cube, size=HP_BOX):
@@ -85,7 +91,7 @@ def highpass_box(cube, size=HP_BOX):
     return c - ndimage.uniform_filter(c, size=(1, size, size), mode="nearest")
 
 
-def reduce_variant(vip, cube, angles, variant, star):
+def reduce_variant(vip, cube, angles, variant, nproc=2):
     """Reduce one chop's frames with one variant.
 
     Parameters
@@ -93,23 +99,23 @@ def reduce_variant(vip, cube, angles, variant, star):
     vip : module
         ``vip_hci``.
     cube : ndarray, shape (n, ny, nx)
-        The frames, the star at ``star``.
+        The frames.
     angles : ndarray, shape (n,)
         Their parallactic angles, degrees, as given.
     variant : str
         One of ``VARIANTS``.
-    star : tuple of 2 float
-        The star's (x, y), px.
+    nproc : int, default 2
+        Processes for ``pca_annular``.
 
     Returns
     -------
     image : ndarray, shape (ny, nx)
         The final image.
     """
-    if variant == "fullframe_defaults":
-        return np.asarray(vip.psfsub.pca(np.asarray(cube, float), angles, ncomp=1, verbose=False, cxy=star), float)
-    kw = dict(radius_int=RADIUS_INT, verbose=False, nproc=2, cxy=star)
     c = np.asarray(cube, float)
+    if variant == "fullframe_defaults":
+        return np.asarray(vip.psfsub.pca(c, angles, ncomp=1, verbose=False), float)
+    kw = dict(verbose=False, nproc=nproc, svd_mode="eigen")
     if variant == "annular_k20":
         kw["ncomp"] = 20
     elif variant == "annular_hp25":
@@ -140,6 +146,7 @@ def main(argv=None):
     ap.add_argument("--sets", default="pyNOMIC,IDL_port")
     ap.add_argument("--chops", default="A")
     ap.add_argument("--variants", default=",".join(VARIANTS))
+    ap.add_argument("--nproc", type=int, default=2)
     a = ap.parse_args(argv)
     variants = a.variants.split(",")
     bad = [v for v in variants if v not in VARIANTS]
@@ -160,10 +167,9 @@ def main(argv=None):
         for ch in a.chops.split(","):
             cube = np.asarray(fits.getdata(os.path.join(a.input_dir, f"{s}_chop{ch}_cube_crop300.fits")), float)
             ang = np.asarray(fits.getdata(os.path.join(a.input_dir, f"{s}_chop{ch}_angles.fits")), float)
-            star = ((cube.shape[2] - 1) / 2.0, (cube.shape[1] - 1) / 2.0)
             for v in variants:
                 t0 = time.time()
-                img = reduce_variant(vip, cube, ang, v, star)
+                img = reduce_variant(vip, cube, ang, v, nproc=a.nproc)
                 dt = time.time() - t0
                 ring, rsd = mr.ring_measures(img, R_IN, R_OUT)
                 fits.writeto(os.path.join(a.out_dir, f"{s}_chop{ch}_{v}.fits"), img.astype(np.float32))
