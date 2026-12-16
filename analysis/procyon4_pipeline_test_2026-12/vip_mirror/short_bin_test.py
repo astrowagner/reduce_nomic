@@ -9,7 +9,7 @@ pyNOMIC's frames, with KLIP-TPE's noise-weighted combination (``nwadi``, the run
 
 Usage
 -----
-python3 short_bin_test.py INPUT_DIR OUT_FILE
+python3 short_bin_test.py INPUT_DIR OUT_FILE [--bin-tail {keep,fold}]
 
 Parameters
 ----------
@@ -18,6 +18,11 @@ INPUT_DIR : str
     ``<SET>_chop<A|B>_angles.fits`` for SET pyNOMIC and IDL_port.
 OUT_FILE : str
     The table to write; it must not exist.
+--bin-tail : {"keep", "fold"}, default "keep"
+    What KLIP-TPE does with a last bin of fewer than half ``bin`` frames: "keep" leaves it a bin of its
+    own (every klip-tpe before c05592e, and the reducer's default after it); "fold" joins it to the bin
+    before where the angle limit allows, else splits the two bins' frames evenly (klip-tpe c05592e or
+    later, ``klip.bin_groups(..., tail="fold")``).  "keep" sends no ``bin_tail`` in the request.
 
 Returns
 -------
@@ -28,7 +33,8 @@ None
 
 Notes
 -----
-Needs klip-tpe importable (its e9123c2 checkout on ``PYTHONPATH``).  The annulus is 39.11-83.80 px
+Needs klip-tpe importable (a checkout on ``PYTHONPATH``: e9123c2 for the first table, c05592e or later
+for ``--bin-tail fold``).  The annulus is 39.11-83.80 px
 about (nx/2, ny/2), as in the run; 2 px at each edge are left out of the statistics.
 """
 import os
@@ -110,6 +116,10 @@ def main(argv):
     None
         Writes OUT_FILE.
     """
+    tail = "keep"
+    if len(argv) == 4 and argv[2] == "--bin-tail" and argv[3] in ("keep", "fold"):
+        tail = argv[3]
+        argv = argv[:2]
     if len(argv) != 2:
         sys.exit(__doc__.split("Parameters")[0])
     ind, out = argv
@@ -122,7 +132,7 @@ def main(argv):
     yy, xx = np.mgrid[0:61, 0:61]
     psf = np.exp(-4.0 * np.log(2.0) * ((xx - 30.0) ** 2 + (yy - 30.0) ** 2) / FWHM_PX ** 2)
     lines = ["# annulus 2 (39.11-83.80 px) with the pyNOMIC winner's bin 16, rotations, KL modes and sectors; "
-             "no frame cut, no high-pass",
+             f"no frame cut, no high-pass; bin_tail {tail}",
              "# frames  combination  frame range           bins/chop  robust sigma  sigma_LS (25 px boxcar)"]
     for s, combs in (("pyNOMIC", ("mean", "nwadi")), ("IDL_port", ("mean",))):
         data = {p: (np.asarray(fits.getdata(os.path.join(ind, f"{s}_chop{c}_cube_crop300.fits")), np.float32),
@@ -132,6 +142,8 @@ def main(argv):
             common = {"inrad": inner, "outrad": outer, "bin": b, "filter": 0, "angsep": angsep, "anglemax": amax,
                       "spat_mean": False, "temp_mean": False, "comb_type": comb, "corr_thresh": 0.0,
                       "noise_max": 3.0, "coronoise_max": 3.0, "fast": False}
+            if tail != "keep":
+                common["bin_tail"] = tail
             per = {p: dict(common, k_klip=k, n_ang=n) for p, (k, n) in parts.items()}
             for label, sl in (("all 388 frames", slice(0, 388)), ("first 384 frames", slice(0, 384)),
                               ("frames 4-387", slice(4, 388))):
@@ -142,7 +154,9 @@ def main(argv):
                                               x=np.zeros(0)), None, False, "short_bin_test")
                 img = np.asarray(ev.image, float)
                 ang = data["left_A"][1][sl]
-                nb = int(bin_groups(ang, b, np.degrees(0.5 * 1.028 * 15.2271 / outer)).max()) + 1
+                dth = np.degrees(0.5 * 1.028 * 15.2271 / outer)
+                grp = bin_groups(ang, b, dth) if tail == "keep" else bin_groups(ang, b, dth, tail)
+                nb = int(grp.max()) + 1
                 lines.append(f"{s:9s} {comb:11s}  {label:20s}  {nb:9d}  {robust_sigma(img, inner, outer):12.3e}  "
                              f"{large_scale_sigma(img, inner, outer):12.3e}")
                 print(lines[-1], flush=True)

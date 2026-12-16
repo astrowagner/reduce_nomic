@@ -5,13 +5,14 @@ checked against KLIP-TPE's reducer on the same binned frames (``klip_tpe_mirror.
 binned with ``vip_hci.preproc.cube_subsample`` (mean, 16 frames) and the frames it leaves over
 averaged into a short last bin, as KLIP-TPE does (``--drop-short-bin`` leaves them out, as
 ``cube_subsample`` alone does), each annulus reduced with
-``vip_hci.psfsub.pca_annular`` (``scaling=None``, every other frame a reference, the residual frames
-turned about the star with bilinear interpolation and averaged), and the chops averaged.  The
-parameters are those of ``mirror_setup.py``.
+``vip_hci.psfsub.pca_annular`` (``scaling=None`` unless ``--scaling`` says otherwise, every other frame a
+reference, the residual frames turned about the star with bilinear interpolation and averaged), and the
+chops averaged.  The parameters are those of ``mirror_setup.py``.
 
 Usage
 -----
 python3 vip_check.py --set NAME CUBE_A CUBE_B ANGLES_A ANGLES_B [--set ...] --out OUT_DIR [--drop-short-bin]
+    [--scaling {none,temp-mean,spat-mean}]
 
 Parameters
 ----------
@@ -23,6 +24,10 @@ Parameters
     New folder for the outputs; it must not exist.
 --drop-short-bin : flag
     Leave out the frames after the last full bin, in place of averaging them into a short last bin.
+--scaling : {"none", "temp-mean", "spat-mean"}, default "none"
+    ``pca_annular``'s ``scaling``: "temp-mean" subtracts each pixel's mean over all the chop's binned
+    frames from each sector before the references are chosen, "spat-mean" each frame's mean over the
+    sector.
 
 Returns
 -------
@@ -31,7 +36,7 @@ None
     shape (m, ny, nx) with m = ceil(n / 16), or n // 16 with ``--drop-short-bin``),
     ``<NAME>_binned_angles_chopA.fits`` and ``_chopB.fits``,
     ``<NAME>_vip_chopA.fits`` and ``_chopB.fits`` (each chop's image, NaN outside the annuli) and
-    ``<NAME>_vip.fits`` (the chops' mean); and ``versions.txt``.
+    ``<NAME>_vip.fits`` (the chops' mean); and ``versions.txt`` (with the scaling).
 """
 import argparse
 import os
@@ -65,7 +70,7 @@ def annulus_mask(shape, inner, outer):
     return (r >= inner) & (r < outer)
 
 
-def reduce_chop(cube, angles, chop, short_bin=True):
+def reduce_chop(cube, angles, chop, short_bin=True, scaling=None):
     """Bin one chop and reduce each annulus with VIP.
 
     Parameters
@@ -79,6 +84,8 @@ def reduce_chop(cube, angles, chop, short_bin=True):
     short_bin : bool, default True
         Whether the frames after the last full bin make a short last bin (their mean and their
         angles' mean), as in KLIP-TPE.
+    scaling : {None, "temp-mean", "spat-mean"}, default None
+        ``pca_annular``'s ``scaling``.
 
     Returns
     -------
@@ -105,7 +112,7 @@ def reduce_chop(cube, angles, chop, short_bin=True):
         frame = vip.psfsub.pca_annular(
             binned, bangles, radius_int=int(inner), asize=int(outer - inner), fwhm=ms.FWHM_PX,
             n_segments=nseg, theta_init=0, delta_rot=ms.vip_delta_rot(inner, outer, angsep), ncomp=k,
-            scaling=None, svd_mode="lapack", min_frames_lib=2, max_frames_lib=1000,
+            scaling=scaling, svd_mode="lapack", min_frames_lib=2, max_frames_lib=1000,
             imlib="skimage", interpolation="bilinear", collapse="mean", verbose=False, nproc=1, cxy=star)
         m = annulus_mask((ny, nx), inner, outer)
         image[m] = frame[m]
@@ -130,6 +137,7 @@ def main(argv=None):
                     metavar=("NAME", "CUBE_A", "CUBE_B", "ANGLES_A", "ANGLES_B"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--drop-short-bin", action="store_true")
+    ap.add_argument("--scaling", choices=("none", "temp-mean", "spat-mean"), default="none")
     a = ap.parse_args(argv)
     if os.path.exists(a.out):
         ap.error(f"{a.out} exists")
@@ -137,7 +145,8 @@ def main(argv=None):
     import vip_hci
     import skimage
     with open(os.path.join(a.out, "versions.txt"), "w") as f:
-        f.write(f"vip_hci {vip_hci.__version__}\nnumpy {np.__version__}\nscikit-image {skimage.__version__}\n")
+        f.write(f"vip_hci {vip_hci.__version__}\nnumpy {np.__version__}\nscikit-image {skimage.__version__}\n"
+                f"scaling {a.scaling}\n")
     for name, cube_a, cube_b, ang_a, ang_b in a.set:
         imgs = []
         for chop, cpath, apath in (("A", cube_a, ang_a), ("B", cube_b, ang_b)):
@@ -145,7 +154,8 @@ def main(argv=None):
             ang = np.asarray(fits.getdata(apath), float).ravel()
             if cube.shape[0] != ang.size or cube.shape[1] % 2 or cube.shape[2] % 2:
                 ap.error(f"{cpath}: {cube.shape} with {ang.size} angles (frames must match, sides be even)")
-            binned, bangles, img = reduce_chop(cube, ang, chop, short_bin=not a.drop_short_bin)
+            binned, bangles, img = reduce_chop(cube, ang, chop, short_bin=not a.drop_short_bin,
+                                               scaling=None if a.scaling == "none" else a.scaling)
             fits.writeto(os.path.join(a.out, f"{name}_binned_chop{chop}.fits"), binned.astype(np.float32))
             fits.writeto(os.path.join(a.out, f"{name}_binned_angles_chop{chop}.fits"), np.asarray(bangles, float))
             fits.writeto(os.path.join(a.out, f"{name}_vip_chop{chop}.fits"), img.astype(np.float32))
