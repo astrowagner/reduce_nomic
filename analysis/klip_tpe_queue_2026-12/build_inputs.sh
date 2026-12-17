@@ -3,7 +3,7 @@
 # for one night or jointly.
 #
 # usage: ARCHIVE="$HOME/mnt/NOMIC" COMMAND_ARCHIVE=/mnt/RAID64TB/NOMIC PY="$HOME/venv/bin/python" \
-#        TAG=single_night_four_annuli USE_CONTRAST=5e-4 ANNULI=4 [OUT_FOLDER=... LABELS="P10 P11"] \
+#        TAG=Procyon_20230311_six_annuli USE_CONTRAST=1.5e-3 [ANNULI=4] [OUT_FOLDER=... LABELS="20230201 20230202"] \
 #        bash analysis/klip_tpe_queue_2026-12/build_inputs.sh NIGHT [NIGHT ...]
 #
 # Kevin, 2026-12-17 12:58 MST: "Patrick is idle and I want to continue the processing (with displays)". The
@@ -34,6 +34,8 @@
 #     Python with numpy and astropy.
 # TAG : environment variable, str
 #     The set's tag: inputs_<TAG>/, run_<TAG>.sh, run_<TAG>_smoke.sh and resume_<TAG>.sh. Letters, digits, _.
+#     KLIP-TPE names the live window and its panel titles after the run folder, run_<TAG>, so name TAG after
+#     the data set's folder and the set-up, e.g. Procyon_20230311_six_annuli (Kevin, 2026-12-17 13:55 MST).
 # ANNULI : environment variable, 6 or 4, default 6
 #     Six annuli to 5.5", or the first four to 3.5".
 # USE_CONTRAST : environment variable, float
