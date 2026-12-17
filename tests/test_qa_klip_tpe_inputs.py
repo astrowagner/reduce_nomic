@@ -144,6 +144,21 @@ def test_changed_or_merged_frames_fail(tmp_path, kw):
     assert run(red, inp) == 1
 
 
+def test_centroid_search_and_median_frame():
+    """A bright pixel far from the center does not pull the centroid when the search is limited."""
+    yy, xx = np.mgrid[0:61, 0:61]
+    img = np.exp(-0.5 * ((xx - 30) ** 2 + (yy - 30) ** 2) / 1.5 ** 2)
+    img[5, 50] = 3.0
+    assert qa.centroid(img)[0] == pytest.approx(50.0)
+    xc, yc = qa.centroid(img, search=20.0)
+    assert abs(xc - 30) < 1e-9 and abs(yc - 30) < 1e-9
+    cube = np.stack([img, img + 1, np.full_like(img, np.nan)])
+    cube[0, 0, 0] = np.nan
+    med, share = qa.median_frame(cube, rows=7)
+    assert med[0, 0] == pytest.approx(img[0, 0] + 1) and med[30, 30] == pytest.approx(1.5)
+    assert share == pytest.approx((2 * 61 * 61 - 1) / (3 * 61 * 61))
+
+
 def test_centroid_ignores_nan():
     """The centroid of a symmetric star with NaN beside it is its center."""
     yy, xx = np.mgrid[0:15, 0:15]
