@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run KLIP-TPE runs one after another on one card, from a queue file that is read afresh before each run.
 #
-# Usage: KT=/home/wagner/venvs/klip-tpe-945cbc8/bin/klip-tpe CARD=alice [WORKERS=46] bash run_queue.sh QUEUE_FILE
+# Usage: KT=/home/wagner/venvs/klip-tpe-945cbc8/bin/klip-tpe CARD=alice [WORKERS=46] [BATCH=auto] \
+#        [EXTRA_ARGS="--score-threads 4"] bash run_queue.sh QUEUE_FILE
 #
 # Each line of QUEUE_FILE names a run as "FOLDER TAG"; blank lines and lines starting with # are skipped.
 # FOLDER is a folder of the archive whose klip_tpe/ holds run_<TAG>.sh, run_<TAG>_smoke.sh and resume_<TAG>.sh
@@ -18,7 +19,8 @@
 #   - a run folder without final_results.json whose lock nobody holds: stops (resume the run with
 #     resume_<TAG>.sh, then start the queue again);
 #   - otherwise the smoke test (skipped when klip_tpe/smoke_<TAG>/ is there), then the run, each with
-#     --gpu-device <the card's UUID> --batch auto appended and WORKERS in the environment. Their output also
+#     --gpu-device <the card's UUID> --batch <BATCH> and EXTRA_ARGS appended and WORKERS in the environment.
+#     Their output also
 #     goes to smoke_<TAG>.log and run_<TAG>.log beside the scripts. A smoke test or run that fails, or a run
 #     that ends without final_results.json, stops the queue;
 # * ends when every line's run has finished.
@@ -36,7 +38,17 @@
 #     card's UUID as nvidia-smi -L shows it.
 # WORKERS : environment variable, default 46
 #     klip-tpe's worker budget for each run and smoke test: half of patrick's 96 threads, so that two queues
-#     can run at once, one per card.
+#     can run at once, one per card. A small number, such as 2, leaves the CPU nearly free: with the card
+#     on the side (klip-tpe's default placement) the card takes nearly all the trials, and also the jobs of
+#     the stages outside the search, which under --gpu-place whole stay on the CPU workers alone.
+# BATCH : environment variable, default auto
+#     klip-tpe's --batch: the CPU workers' trials in flight, a number or auto (8 to 64, moved every 25
+#     trials). 1 keeps a single trial on a small CPU budget, so an annulus' search does not end waiting
+#     for many slow CPU trials. The card's lane keeps its own queue (--gpu-queue).
+# EXTRA_ARGS : environment variable, default empty
+#     Further klip-tpe options for every smoke test and run, split on spaces, such as "--score-threads 4"
+#     (at most 4 threads scoring draws at once). Kevin, 2026-12-17 23:14 MST: "resume but only on the
+#     cards and with minimal cpu use".
 # ARCHIVE : environment variable, default /mnt/RAID64TB/NOMIC
 #     The NOMIC archive.
 # POLL : environment variable, default 60
@@ -64,6 +76,8 @@ KT="${KT:?set KT to the klip-tpe executable of the pinned clone}"
 CARD="${CARD:?set CARD to alice, kim or a card UUID}"
 export KT
 export WORKERS="${WORKERS:-46}"
+BATCH="${BATCH:-auto}"
+read -r -a EXTRA <<< "${EXTRA_ARGS:-}"
 export PYTHONUNBUFFERED=1
 ARCHIVE="${ARCHIVE:-/mnt/RAID64TB/NOMIC}"
 POLL="${POLL:-60}"
@@ -103,7 +117,7 @@ next_entry() {
     done < "${QUEUE:?}"
 }
 
-say "queue ${QUEUE}: card ${UUID}, WORKERS=${WORKERS}, KT=${KT}"
+say "queue ${QUEUE}: card ${UUID}, WORKERS=${WORKERS}, BATCH=${BATCH}, EXTRA_ARGS=${EXTRA_ARGS:-}, KT=${KT}"
 while true; do
     if [ -e "${STOP:?}" ]; then
         say "${STOP} is there: stopping"
@@ -151,12 +165,12 @@ while true; do
     else
         say "smoke test ${FOLDER} ${TAG}"
         st=0
-        bash "${D:?}/run_${TAG:?}_smoke.sh" --gpu-device "${UUID:?}" --batch auto 2>&1 | tee -i -a "${D:?}/smoke_${TAG:?}.log" || st=$?
+        bash "${D:?}/run_${TAG:?}_smoke.sh" --gpu-device "${UUID:?}" --batch "${BATCH:?}" ${EXTRA[@]+"${EXTRA[@]}"} 2>&1 | tee -i -a "${D:?}/smoke_${TAG:?}.log" || st=$?
         [ "${st}" -eq 0 ] || { say "smoke test ${FOLDER} ${TAG} failed (status ${st}): stopping"; exit 1; }
     fi
     say "starting ${FOLDER} ${TAG}"
     st=0
-    bash "${D:?}/run_${TAG:?}.sh" --gpu-device "${UUID:?}" --batch auto 2>&1 | tee -i -a "${D:?}/run_${TAG:?}.log" || st=$?
+    bash "${D:?}/run_${TAG:?}.sh" --gpu-device "${UUID:?}" --batch "${BATCH:?}" ${EXTRA[@]+"${EXTRA[@]}"} 2>&1 | tee -i -a "${D:?}/run_${TAG:?}.log" || st=$?
     if [ "${st}" -ne 0 ] || [ ! -f "${RUN:?}/final_results.json" ]; then
         say "${FOLDER} ${TAG} ended without final_results.json (status ${st}): stopping; resume it with resume_${TAG}.sh"
         exit 1

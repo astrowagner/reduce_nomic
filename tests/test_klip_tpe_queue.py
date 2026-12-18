@@ -141,6 +141,19 @@ def test_kim_and_a_worker_budget(tmp_path):
     assert bad.returncode == 2 and not (_kt(tmp_path / "b", RUNS[0][0]) / f"smoke_{RUNS[0][1]}").exists()
 
 
+def test_batch_and_extra_arguments_reach_smoke_tests_and_runs(tmp_path):
+    """BATCH replaces --batch auto, and EXTRA_ARGS is appended, split on spaces, to smoke tests and runs alike."""
+    queue_sh, queue, env = _setup(tmp_path, runs=RUNS[:1])
+    r = _run(queue_sh, queue, dict(env, WORKERS="2", BATCH="1", EXTRA_ARGS="--score-threads 4"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    kt = _kt(tmp_path, RUNS[0][0])
+    for d in (kt / f"smoke_{RUNS[0][1]}", kt / f"run_{RUNS[0][1]}"):
+        assert (d / "args.txt").read_text().split() == ["--gpu-device", ALICE, "--batch", "1",
+                                                        "--score-threads", "4"]
+        assert (d / "workers.txt").read_text().strip() == "2"
+    assert "BATCH=1, EXTRA_ARGS=--score-threads 4" in (queue.parent / "queue.log").read_text()
+
+
 def test_lines_added_while_running_are_taken(tmp_path):
     """The queue file is read before each run, so a line added during the first run runs next."""
     folder, tag = RUNS[0]
